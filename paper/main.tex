@@ -296,6 +296,19 @@ geometry (lane continuation, intersection topology, crosswalk and arrow placemen
 completing the hidden cells is exactly the imagination task Mode~1 faces beyond its field of view. Stage~1
 initialises Mode~1's BEV network from the prior.
 
+\subsection{Designing for a bandwidth-bound SoC}
+Jetson Thor shares about 273\,GB/s of LPDDR bandwidth between CPU and GPU, so the arithmetic intensity of every
+operator decides its cost. Profiling our first prototype showed that depthwise convolutions, GroupNorm,
+NCHW$\leftrightarrow$NHWC conversions and broadcast-heavy element-wise code in the lifter dominated the step time
+(1--2.5\,s per training step). Five changes brought it to 0.43\,s (one camera, batch 8) and cut memory from about 35\,GB to
+7--14\,GB:
+(i)~dense $3{\times}3$ convolutions with BatchNorm, which fuse into one kernel, instead of ConvNeXt blocks in the BEV network;
+(ii)~lifting at two resolutions, so that fine cells only sample fine features;
+(iii)~set pooling written as plain tensor algebra and fused by \texttt{torch.compile};
+(iv)~frozen early backbone stages, so they keep no activations for the backward pass;
+(v)~a narrow descriptor MLP. Because the lifter's projections and its $1{\times}1$ value/logit projection commute
+with bilinear sampling, the projection runs once per image pixel rather than once per (cell, hypothesis) sample.
+
 \subsection{Deployment on Thor}
 For a fixed vehicle the calibration is constant, so \emph{rig compilation} (a few tens of milliseconds) folds
 every calibration-only quantity into constants: sampling grids, validity masks, footprint densities and even
@@ -423,6 +436,23 @@ errors, so the Bayes product becomes over-confident within a second; the barycen
 inherits external Bayesianity from log-linear pools~\citep{genest1986combining}. The weights $w$ encode the fact
 that a monocular mapper is most accurate close to the camera and where it is confident.
 
+\begin{proposition}[Camera-shaped masked map autoencoding learns the imagination posterior]
+\label{prop:prior}
+Let maps $m\sim p(m)$ and visibility masks $M\sim q(M\mid m)$, with $M_g=1$ for observed cells. A network
+$f_\phi(M\odot m, M)$ trained to minimise $\mathbb{E}_{m,M}\sum_{g:M_g=0}-\log f_\phi(\cdot)_g[m_g]$ has, at the
+optimum and for every hidden cell, $f_\phi(M\odot m,M)_g=p(m_g\mid M\odot m, M)$.
+\end{proposition}
+\begin{proof}
+The objective decomposes over hidden cells, and for each cell the cross-entropy is a strictly proper scoring rule.
+Its expectation over $m_g$ given the network input is minimised uniquely by the true conditional
+distribution~\citep{brier1950,guo2017calibration}.
+\end{proof}
+The mask distribution decides \emph{which} conditional is learned. With field-of-view wedges, range-dependent
+sparsity and occlusion shadows, $q$ approximates the visibility patterns of real cameras, so the prior learns the
+completion Mode~1 needs beyond its field of view and behind occluders. Generic random masks would teach a different
+completion, mostly local interpolation. The prior needs labels only, which are cheap to have in large
+quantities.
+
 \paragraph{Mode 2 as a filter.} For a static world map the exact Bayes-filter prediction
 step~\citep{thrun2005probabilistic} in the ego frame is a pure warp by the ego motion. Mode~2 implements this
 step analytically (Sec.~\ref{sec:mode2}), so the network only has to learn the measurement update (ConvGRU)
@@ -476,6 +506,7 @@ batch 8, AdamW, cosine schedule, EMA of the weights~\citep{polyak1992averaging}.
 \ResTabMain
 \ResTabRange
 \ResTabAgnostic
+\ResTabRealCams
 \ResTabLatency
 \ResTabProps
 \ResTabOdo
@@ -493,5 +524,29 @@ packed, and a vectorised output head on top of the raster map.
 
 \bibliographystyle{plainnat}
 \bibliography{refs}
+
+\appendix
+\section{Verification of the implementation}
+\label{app:verify}
+Claims about agnosticism are only as good as the geometry code behind them. The following checks run in
+the repository (\texttt{tests/}, \texttt{scripts/viz/}) and are repeated for every released checkpoint.
+\begin{itemize}
+\item \textbf{Projection round trip}: projecting and unprojecting through the f-theta, pinhole and equidistant
+models reproduces pixels to within $2\cdot10^{-4}$\,px. The f-theta inverse uses the backward polynomial followed
+by Newton refinement on the forward polynomial.
+\item \textbf{Label--image alignment}: painting the BEV labels into each camera by ray casting onto $z=0$ puts lane
+lines, crosswalks and road edges on the image markings. This holds for the front camera of both mounting variants and
+for the six surround cameras used only in evaluation.
+\item \textbf{Virtual cameras}: re-rendered pinhole, equidistant and f-theta views with random rotations and
+mounting offsets keep the painted labels aligned (Prop.~\ref{prop:rerender}).
+\item \textbf{Structural properties} (Table~\ref{tab:props}): permutation invariance, non-interference and
+locality hold to float precision, and the rig-compiled deployment graph reproduces the training graph exactly.
+\item \textbf{Deployment}: the TensorRT FP16 engine agrees with the PyTorch model in the argmax of more than 99\% of the
+cells (Table~\ref{tab:latency}).
+\item \textbf{Evaluation hygiene}: checkpoints are selected on a fixed hold-out of training clips; the
+evaluation clips are used only for reporting. Mode~2 and Mode~3 receive the same corrupted odometry
+trajectory for each clip and noise level, and the 1/3/7-camera variants are scored on identical frames (all
+cameras within 20\,ms of the label time).
+\end{itemize}
 
 \end{document}

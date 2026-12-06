@@ -37,6 +37,33 @@ def newest(suite: str, name: str | None) -> dict | None:
     return json.loads(cands[-1].read_text()) if cands else None
 
 
+def merged(suite: str, names: str | None) -> dict | None:
+    """Merge the results of a Mode-1 solution (modes m1, m3) and a Mode-2 solution (mode m2) of one suite.
+    names: comma-separated solution names; default: the newest solution of each kind."""
+    d = EVAL / suite
+    if names:
+        res = [json.loads((d / n / "results.json").read_text()) for n in names.split(",")
+               if (d / n / "results.json").exists()]
+    else:
+        res = []
+        if d.exists():
+            allr = [json.loads(p.read_text()) for p in sorted(d.glob("*/results.json"), key=lambda p: p.stat().st_mtime)]
+            for kind in ("m1", "m2"):
+                k = [r for r in allr if r.get("kind") == kind]
+                if k:
+                    res.append(k[-1])
+    if not res:
+        return None
+    out = {"suite": suite, "solution": " + ".join(r["solution"] for r in res), "clips": res[0]["clips"],
+           "kind": "+".join(r["kind"] for r in res), "variants": {}}
+    for r in res:
+        for v, vr in r["variants"].items():
+            dst = out["variants"].setdefault(v, {"modes": {}, "gt_temporal": vr.get("gt_temporal", {})})
+            dst["modes"].update(vr["modes"])
+    out["modes"] = [m for m in ("m1", "m2", "m3") if any(m in vr["modes"] for vr in out["variants"].values())]
+    return out
+
+
 def newest_file(sub: str, name: str | None) -> dict | None:
     d = EVAL / sub
     if name:
@@ -97,12 +124,12 @@ def main():
                                 f"\\small\\emph{{Results pending.}}\\end{{table}}")
 
     # ------------------------------------------------------------------ main table
-    core = newest("core", a.core) or newest("quick", a.core)
+    core = merged("core", a.core) or merged("quick", a.core)
     mi = {"m1": "--", "m2": "--", "m3": "--"}
     if core:
         v = core["variants"].get("nominal") or next(iter(core["variants"].values()))
         rows = []
-        for m in core["modes"]:
+        for m in [m for m in core["modes"] if m in v["modes"]]:
             s = v["modes"][m]
             mi[m] = pct(s["mIoU"])
             rows.append(" & ".join([MODE_NAME.get(m, m), pct(s["mIoU"])] + [pct(s["iou"][c]) for c, _ in CLS] +
@@ -120,9 +147,10 @@ def main():
                f"(eager, including data handling).")
         L.append(macro("ResTabMain", table("tab:main", cap, "l" + "r" * (len(CLS) + 7), head, rows, star=True)))
         # range table
-        bands = list(v["modes"][core["modes"][0]]["by_range"].keys())
+        present = [m for m in core["modes"] if m in v["modes"]]
+        bands = list(v["modes"][present[0]]["by_range"].keys())
         rows = [" & ".join([MODE_NAME.get(m, m)] + [pct(v["modes"][m]["by_range"][b]["mIoU"]) for b in bands]) + r"\\"
-                for m in core["modes"]]
+                for m in present]
         L.append(macro("ResTabRange", table("tab:range", "mIoU (\\%) by range band.", "l" + "r" * len(bands),
                                             " & " + " & ".join(bands), rows)))
     else:
@@ -148,6 +176,24 @@ def main():
                                                r"rig variant & mIoU & retained & lane & imag.", rows)))
     else:
         L.append(macro("ResTabAgnostic", pending("tab:agnostic", "Camera-agnosticism suite.")))
+
+    # ------------------------------------------------------------------ real surround cameras
+    rc = merged("realcams", a.realcams)
+    if rc:
+        rows = []
+        for k, vv in rc["variants"].items():
+            for m in [m for m in ("m1", "m2", "m3") if m in vv["modes"]]:
+                s = vv["modes"][m]
+                rows.append(f"\\texttt{{{esc(k)}}} & {MODE_NAME.get(m, m)} & {pct(s['mIoU'])} & "
+                            f"{pct(s['iou']['lane-line'])} & {pct(s['temporal']['TC'])} & "
+                            f"{pct(s['imagination']['mIoU'])} & {num(s['time_per_frame_ms'])}\\\\")
+        cap = (f"Real surround rigs never seen in training: 1, 3 and 7 recorded cameras of the evaluation clips "
+               f"({rc['clips']} clips, identical frames: all cameras within 20\\,ms of the label time). "
+               f"Solution \\texttt{{{esc(rc['solution'])}}}.")
+        L.append(macro("ResTabRealCams", table("tab:realcams", cap, "llrrrrr",
+                                               r"rig & mode & mIoU & lane & TC & imag. & ms/fr", rows, star=True)))
+    else:
+        L.append(macro("ResTabRealCams", pending("tab:realcams", "Real 1/3/7-camera rigs.")))
 
     # ------------------------------------------------------------------ latency
     lat = newest_file("latency", a.latency)
@@ -196,7 +242,7 @@ def main():
         L.append(macro("ResTabProps", pending("tab:props", "Structural properties, measured.")))
 
     # ------------------------------------------------------------------ odometry sweep
-    od = newest("odo_sweep", a.odo)
+    od = merged("odo_sweep", a.odo)
     if od:
         rows = []
         for k, vv in od["variants"].items():

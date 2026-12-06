@@ -36,17 +36,25 @@ for k, c in enumerate(CLASS_COLORS):
 LUT[255] = (32, 34, 40)
 
 
-def resolve_src(src: str, sha12: str) -> str:
+def resolve_sources(src: str, sha12: str) -> dict:
+    """mode -> source id.  src: a suite name (newest source of that suite per mode, e.g. Mode 1/3 from the Stage-1
+    solution and Mode 2 from the Stage-2 solution) or comma-separated '<suite>/<solution>' ids."""
     cands = [s for s in D.pred_sources() if sha12 in s["clips"]]
     if "/" in src:
-        if not any(s["id"] == src for s in cands):
-            raise SystemExit(f"no saved predictions for {sha12} in {src}")
-        return src
-    cands = [s for s in cands if s["suite"] == src] or cands
+        ids = src.split(",")
+        cands = [s for s in cands if s["id"] in ids]
+    else:
+        cands = [s for s in cands if s["suite"] == src] or cands
     if not cands:
-        raise SystemExit(f"no saved predictions for clip {sha12}")
-    newest = max(cands, key=lambda s: (paths.RUNS / "eval" / s["id"] / "preds" / f"{sha12}.npz").stat().st_mtime)
-    return newest["id"]
+        raise SystemExit(f"no saved predictions for clip {sha12} ({src})")
+    cands.sort(key=lambda s: (paths.RUNS / "eval" / s["id"] / "preds" / f"{sha12}.npz").stat().st_mtime)
+    out = {}
+    for s in cands:                                   # newest wins per mode
+        z = D._pred_npz(s["id"], sha12)
+        for m in ("m1", "m2", "m3"):
+            if z is not None and f"{m}_cls" in z:
+                out[m] = s["id"]
+    return out
 
 
 @torch.no_grad()
@@ -136,16 +144,27 @@ def main():
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     sha = a.clip
-    src = resolve_src(a.src, sha)
-    z = D._pred_npz(src, sha)
-    frames = z["frames"].tolist()
-    modes = [m for m in ("m1", "m2", "m3") if f"{m}_cls" in z]
+    srcs = resolve_sources(a.src, sha)
+    Z = {m: D._pred_npz(s, sha) for m, s in srcs.items()}
+    modes = [m for m in ("m1", "m2", "m3") if m in Z]
     mode = a.mode if a.mode in modes else ("m2" if "m2" in modes else modes[0])
-    iou = D.per_frame_iou(src, sha)
+    frames = Z[mode]["frames"].tolist()
+    fidx = {m: {int(t): i for i, t in enumerate(Z[m]["frames"].tolist())} for m in modes}
+
+    def cls_at(m, t):
+        i = fidx[m].get(int(t))
+        return None if i is None else Z[m][f"{m}_cls"][i]
+
+    iou = {"frames": frames}
+    for m in modes:                                    # per-frame mIoU from the source that holds the mode
+        fi = D.per_frame_iou(srcs[m], sha)
+        pos = {int(t): i for i, t in enumerate(fi.get("frames", []))}
+        iou[m] = [fi[m][pos[t]] if t in pos and m in fi else None for t in frames]
     J = D.jpk(sha)
     H, W = J.header["height"], J.header["width"]
     idx = pixel_to_cell(sha, (H, W))
-    out = Path(a.out) if a.out else paths.MEDIA / "videos" / f"{sha}__{src.replace('/', '__')}.mp4"
+    tag = a.src.replace("/", "__").replace(",", "+")
+    out = Path(a.out) if a.out else paths.MEDIA / "videos" / f"{sha}__{tag}.mp4"
     out.parent.mkdir(parents=True, exist_ok=True)
     import imageio_ffmpeg
 
@@ -157,15 +176,15 @@ def main():
     for i, t in enumerate(sel):
         fr = np.full((H_OUT, W_OUT, 3), BG, np.uint8)
         img = J.decode(t)                                        # RGB
-        pc = z[f"{mode}_cls"][i]
+        pc = cls_at(mode, t)
         cam = cv2.resize(paint_camera(img, pc, idx), (960, 540), interpolation=cv2.INTER_AREA)
         fr[0:540, 0:960] = cam
         text(fr, f"{rec.clip_id[:8]}  rig {rec.rig}  t = {t / 10:5.1f} s   camera + {mode.upper()} map", (14, 28), 0.6)
         # BEV panels
         gt = D.codes(sha, t)
         g02 = cv2.resize(gt, (300, 500), interpolation=cv2.INTER_NEAREST)
-        panels = [("labels (SAM 3)", g02)] + [(f"Mode {m[1]}", z[f"{m}_cls"][i]) for m in ("m1", "m2", "m3")
-                                               if f"{m}_cls" in z]
+        panels = [("labels (SAM 3)", g02)] + [(f"Mode {m[1]}", cls_at(m, t)) for m in modes
+                                               if cls_at(m, t) is not None]
         for k, (name, c) in enumerate(panels[:4]):
             x = 960 + k * 240
             fr[56:456, x:x + 240] = bev_rgb(c, (240, 400))

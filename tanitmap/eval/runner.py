@@ -150,9 +150,10 @@ def noisy_odometry(T_world: torch.Tensor, level: float, seed: int) -> torch.Tens
     return torch.stack(out)
 
 
-def coverage02(model_m1: Mapper, x: dict) -> torch.Tensor:
+def coverage02(model_m1: Mapper, x: dict, geo4: dict | None = None) -> torch.Tensor:
     """(B, 500, 300) bool: GT-window cells seen by at least one camera at ground level now (0.4 m geometry)."""
-    geo = model_m1.lift4.geometry(x["rig"], (-(-x["images"].shape[-2] // 4), -(-x["images"].shape[-1] // 4)))
+    geo = geo4 if geo4 is not None else model_m1.lift4.geometry(
+        x["rig"], (-(-x["images"].shape[-2] // 4), -(-x["images"].shape[-1] // 4)))
     K = geo["valid"].shape[2]
     v = geo["valid"][:, :, K // 2].any(1).view(-1, 1, 256, 160).float()           # z = 0 anchor
     v = F.interpolate(v, scale_factor=2, mode="nearest")[:, 0]
@@ -168,8 +169,12 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
     model, kind = load_checkpoint(ckpt, dev)
     m1 = model.m1 if kind == "m2" else model
     modes = [m for m in suite.get("modes", ["m1"]) if (m in ("m1", "m3")) or (m == "m2" and kind == "m2")]
-    if kind == "m2" and "m1" in modes:
-        modes = [m for m in modes if m != "m3"]                                   # m3 runs on Mode-1 weights only
+    # Mode 1 and Mode 3 are reported for the standalone Stage-1 checkpoint; a Mode-2 checkpoint (whose Mode-1 part
+    # was fine-tuned recurrently) reports Mode 2 only, or its internal Mode 1 when the suite has no temporal mode
+    if kind == "m2":
+        modes = ["m2"] if "m2" in modes else [m for m in modes if m == "m1"]
+    if not modes:
+        raise ValueError(f"suite {suite_name} has no mode applicable to a {kind} checkpoint")
     sol_id = f"{kind}-{file_sha(Path(ckpt))}"
     out_dir = EVAL_ROOT / suite_name / (out_name or sol_id)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -220,19 +225,28 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                 state = None
                 clip_acc = {m: SegAccumulator(device=dev) for m in modes}
                 agg = WorldAggregator(device=dev) if "m3" in modes else None
+                geo_cache = {}                    # calibration is constant within a clip: rig-compile once
+
+                def geo_for(rig_, hw, B_):
+                    if (B_, hw) not in geo_cache:
+                        geo_cache[(B_, hw)] = m1.geometry(rig_, hw)
+                    return geo_cache[(B_, hw)]
+
                 for b in dl:
                     x = prepare_eval_rig(b, dev, vspec)
                     codes = x["codes"]
                     code_list.append(codes)
                     lab, seen = labels02(codes)
-                    cov = coverage02(m1, x)
+                    img_hw = tuple(x["images"].shape[-2:])
+                    geo_b = geo_for(x["rig"], img_hw, x["images"].shape[0])
+                    cov = coverage02(m1, x, geo_b["g4"])
                     P = b["pose"].double()
                     poses.append(P)
                     tus.append(b["t_us"])
                     if "m1" in modes or "m3" in modes:
                         t0 = time.time()
                         with torch.autocast("cuda", dtype=torch.bfloat16):
-                            out = m1(x["images"], x["rig"], x["pix_valid"])
+                            out = m1(x["images"], x["rig"], x["pix_valid"], geo_b)
                         prob = torch.softmax(crop_gt(out["logits"]).float(), 1)
                         torch.cuda.synchronize()
                         dtm = time.time() - t0
@@ -264,7 +278,7 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                             t0 = time.time()
                             with torch.autocast("cuda", dtype=torch.bfloat16):
                                 o2, st = model.step(xi["images"], ri, None if state is None else state, T_prior, dt,
-                                                    xi["pix_valid"], correct=True)
+                                                    xi["pix_valid"], geo=geo_for(ri, img_hw, 1), correct=True)
                             torch.cuda.synchronize()
                             timing["m2"] += time.time() - t0
                             if state is not None and "T_used" in st:

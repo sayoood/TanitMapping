@@ -22,7 +22,7 @@ SUITES: dict[str, dict] = {
                   "odo_noise_sweep": [0.0, 1.0, 3.0]},
     # real surround cameras the model never trained on: 1 / 3 / 7 recorded cameras, identical frames (all seven
     # cameras within 20 ms of the label time), all modes at 10 Hz
-    "realcams": {"split": "eval", "clip_stride": 1, "frame_stride": 1, "modes": ["m1", "m2", "m3"], "odo_noise": 1.0,
+    "realcams": {"split": "eval", "clip_stride": 2, "frame_stride": 1, "modes": ["m1", "m2", "m3"], "odo_noise": 1.0,
                  "variants": {
         "real_1": {"real_cams": ["camera_front_wide_120fov"], "dt_cams": _ALL7, "max_dt_ms": 20.0},
         "real_3": {"real_cams": ["camera_front_wide_120fov", "camera_cross_left_120fov",
