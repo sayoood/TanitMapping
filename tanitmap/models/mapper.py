@@ -44,6 +44,11 @@ class MapperConfig:
     n_classes: int = 8
     freeze_stages: int = 2          # backbone stem + stages[0:2] (strides 4, 8) frozen: DINOv3 low-level features kept
     ckpt_lift: bool = False
+    # ablation switches (defaults = the paper model)
+    anchors: str = "elev"           # "elev": z_k = r tan(alpha_k) (Prop. 4); "metric": z_k = h_k
+    height8: tuple = (-1.0, -0.5, 0.0, 0.5, 1.0)   # metric hypotheses (m), used only with anchors="metric";
+    height4: tuple = (-0.5, 0.0, 0.5)              # they equal the angular ones at 28.6 m range
+    jfe: bool = True                # Jacobian Footprint Encoding in the descriptor and the coverage descriptors
     extra: dict = field(default_factory=dict)
 
 
@@ -53,8 +58,9 @@ class Mapper(nn.Module):
         self.cfg = cfg
         self.backbone = Backbone(cfg.backbone, cfg.pretrained)
         self.neck = FPNNeck(self.backbone.channels, cfg.c8, cfg.c4)
-        self.lift8 = GeoLifter(cfg.c8, GRID08, cfg.elev8, cfg.heads8, stride=8)
-        self.lift4 = GeoLifter(cfg.c4, GRID04, cfg.elev4, cfg.heads4, stride=4)
+        hyp8, hyp4 = (cfg.elev8, cfg.elev4) if cfg.anchors == "elev" else (cfg.height8, cfg.height4)
+        self.lift8 = GeoLifter(cfg.c8, GRID08, hyp8, cfg.heads8, stride=8, anchors=cfg.anchors, jfe=cfg.jfe)
+        self.lift4 = GeoLifter(cfg.c4, GRID04, hyp4, cfg.heads4, stride=4, anchors=cfg.anchors, jfe=cfg.jfe)
         self.bev = BEVNet(cfg.c4, cfg.c8, cfg.dims, cfg.depths, cfg.t_blocks, (GRID04.H, GRID04.W), 32, cfg.n_classes)
         if cfg.freeze_stages > 0 and not self.backbone.is_vit:
             frozen = ("embeddings",) + tuple(f"stages.{i}." for i in range(cfg.freeze_stages))

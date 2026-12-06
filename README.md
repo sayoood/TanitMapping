@@ -52,6 +52,11 @@ python scripts/eval/run_eval.py --suite agnostic --ckpt runs/m1_v1/ckpt_best.pt
 python scripts/eval/bench_latency.py --ckpt runs/m1_v1/ckpt_best.pt
 ```
 
+The whole chain runs unattended: `scripts/pipeline_after_m1.sh` (Mode 2, all evaluations, latency, paper,
+videos), then `scripts/pipeline_ablations.sh` (no map prior; rig-A-only training) and
+`scripts/pipeline_ablations2.sh` (no Jacobian Footprint Encoding, `--no-jfe`; metric height hypotheses,
+`--anchors metric`). Ablations stop at a common step of the main run's schedule and are compared with its snapshot there.
+
 ## Data and licence
 
 The models are trained on clips of NVIDIA's PhysicalAI-Autonomous-Vehicles dataset with automatically generated

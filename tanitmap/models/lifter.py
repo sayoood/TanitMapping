@@ -18,6 +18,9 @@ cameras.  A cell no camera sees gets a learned null token; the BEV network must 
 Height hypotheses follow the viewing geometry: z_k = r_xy * tan(alpha_k), i.e. fixed elevation offsets, which
 cover road slope and body pitch at a constant angular (= pixel) spacing at every range.
 
+Ablation switches (MapperConfig): anchors="metric" uses fixed heights z_k = h_k instead; jfe=False replaces the
+two px/m entries of gamma and the footprint-density coverage descriptor by constants (no resolution information).
+
 Multi-resolution: stride-8 features are lifted to a 0.8 m grid and stride-4 features to a 0.4 m grid, so a BEV
 cell and a feature pixel have comparable footprints at the ranges where each matters.
 """
@@ -77,11 +80,15 @@ def set_pool_fast(*args, **kw):
 
 class GeoLifter(nn.Module):
     def __init__(self, c_feat: int, grid: BevGrid, elev_deg=(-2.0, -1.0, 0.0, 1.0, 2.0), heads: int = 4,
-                 stride: int = 8, z0: float = 0.0, compiled: bool = True):
+                 stride: int = 8, z0: float = 0.0, compiled: bool = True, anchors: str = "elev", jfe: bool = True):
         super().__init__()
         assert c_feat % heads == 0
+        assert anchors in ("elev", "metric")
         self.c, self.h, self.grid, self.stride = c_feat, heads, grid, stride
-        self.register_buffer("alpha", torch.tensor([math.radians(a) for a in elev_deg]), persistent=False)
+        self.anchors, self.jfe = anchors, jfe
+        # hypothesis parameters: elevation angles in radians ("elev") or heights in metres ("metric")
+        hyp = [math.radians(a) for a in elev_deg] if anchors == "elev" else [float(a) for a in elev_deg]
+        self.register_buffer("alpha", torch.tensor(hyp), persistent=False)
         self.register_buffer("cells", grid.centers().view(-1, 2), persistent=False)
         self.z0 = z0
         self.compiled = compiled
@@ -101,8 +108,13 @@ class GeoLifter(nn.Module):
         xy = self.cells.to(dev)
         P = xy.shape[0]
         r = torch.linalg.norm(xy, dim=-1)
-        z = self.z0 + r[None] * torch.tan(self.alpha.to(dev))[:, None]                 # (K, P)
-        pts = torch.cat([xy[None].expand(K, P, 2), z[..., None]], -1).reshape(1, K * P, 3).expand(B, -1, -1)
+        if self.anchors == "elev":
+            z = self.z0 + r[None] * torch.tan(self.alpha.to(dev))[:, None]             # (K, P)
+            a_desc = self.alpha.to(dev) / math.radians(2.0)
+        else:
+            z = (self.z0 + self.alpha.to(dev))[:, None].expand(K, P)                    # (K, P) fixed heights
+            a_desc = self.alpha.to(dev)                                                 # +-1 m ~ +-2 deg range
+        pts =torch.cat([xy[None].expand(K, P, 2), z[..., None]], -1).reshape(1, K * P, 3).expand(B, -1, -1)
         pts = pts.to(rig["T"].dtype)
         uv, valid, theta, pc = project(rig, pts)                                        # (B,N,KP,..)
         d = 0.1
@@ -110,14 +122,16 @@ class GeoLifter(nn.Module):
         uy, _, _, _ = project(rig, pts + pts.new_tensor([0, d, 0]))
         dens_x = (torch.linalg.norm(ux - uv, dim=-1) / d / self.stride).clamp(1e-4, 1e4)
         dens_y = (torch.linalg.norm(uy - uv, dim=-1) / d / self.stride).clamp(1e-4, 1e4)
-        o = rig["T"][..., :3, 3]                                                         # (B,N,3) camera centres
+        if not self.jfe:                                    # ablation: no resolution information anywhere
+            dens_x, dens_y = torch.ones_like(dens_x), torch.ones_like(dens_y)
+        o =rig["T"][..., :3, 3]                                                         # (B,N,3) camera centres
         dvec = pts[:, None] - o[:, :, None]                                              # rig-frame view vectors
         rng = torch.linalg.norm(dvec, dim=-1).clamp_min(0.1)
         sin_graze = (-dvec[..., 2] / rng).clamp(-1, 1)
         az = torch.atan2(dvec[..., 1], dvec[..., 0])
-        a = self.alpha.to(dev).repeat_interleave(P)[None, None].expand(B, N, -1)
+        a = a_desc.repeat_interleave(P)[None, None].expand(B, N, -1)
         gamma = torch.stack([torch.log(rng) / math.log(100.0), sin_graze * 10, torch.cos(theta),
-                             torch.log2(dens_x) / 4, torch.log2(dens_y) / 4, a / math.radians(2.0),
+                             torch.log2(dens_x) / 4, torch.log2(dens_y) / 4, a,
                              torch.cos(az), torch.sin(az)], -1)                        # (B,N,KP,8)
         H, W = feat_hw
         S = self.stride

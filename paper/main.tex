@@ -506,7 +506,21 @@ gives a natural cross-rig test. The other six surround cameras are used only for
 
 \paragraph{Training.} Stage~0 (map prior): \ResPriorSteps\ steps. Stage~1 (Mode~1): \ResMoneSteps\ steps,
 batch 8, AdamW, cosine schedule, EMA of the weights~\citep{polyak1992averaging}. Stage~2 (Mode~2):
-\ResMtwoSteps\ steps on 6-frame sequences. Everything runs on one Jetson Thor.
+\ResMtwoSteps\ steps on 18-frame sequences (three 6-frame chunks of truncated back-propagation). Everything
+runs on one Jetson Thor.
+
+\paragraph{Ablations.} Each ablation changes one factor and trains Mode~1 on the main run's 40k-step learning-rate
+schedule, stopped at a common step; it is compared with the main run's snapshot at that step.
+(i)~\emph{No map prior}: the BEV network starts from random weights instead of Stage~0.
+(ii)~\emph{Rig A only}: training sees one of the two front mounting variants; both are tested.
+(iii)~\emph{No footprint encoding}: the two $\log_2\|\partial u/\partial\cdot\|$ entries of $\gamma$ and the
+footprint-density coverage descriptor are replaced by constants, so the lifter knows range and viewing angles
+but not how many pixels a camera spends on a cell. Prop.~\ref{prop:jfe} predicts the largest losses on the
+lens and resolution variants and on the real surround rigs, whose cameras differ in focal length.
+(iv)~\emph{Metric height hypotheses}: $z_k=h_k$ with $h\in\{0,\pm0.5,\pm1\}$\,m at 0.8\,m and
+$\{0,\pm0.5\}$\,m at 0.4\,m, equal to the angular hypotheses at 28.6\,m. Prop.~\ref{prop:anchors} predicts the
+largest losses under camera pitch changes and at long range.
+Tables~\ref{tab:ablation} and~\ref{tab:ablgeo} report the results.
 
 \newcommand{\PrivFig}[2]{\IfFileExists{figures/private/#1.pdf}{\includegraphics[width=#2]{figures/private/#1.pdf}}%
 {\fbox{\parbox[c][2.2cm][c]{#2}{\centering\small\emph{#1: results pending}}}}}
@@ -543,6 +557,7 @@ the 100\,ms budget, and trajectory error of raw vs.\ corrected odometry under in
 \ResTabProps
 \ResTabOdo
 \ResTabAblation
+\ResTabAblGeo
 
 \begin{figure}[t]
 \centering

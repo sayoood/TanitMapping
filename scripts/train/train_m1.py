@@ -83,6 +83,9 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--snapshot-every", type=int, default=8000, help="keep EMA snapshots for matched-step ablations")
     ap.add_argument("--stop-at", type=int, default=0, help="stop early but keep the --steps LR schedule (ablations)")
+    ap.add_argument("--anchors", choices=["elev", "metric"], default="elev",
+                    help="ablation: 'metric' = fixed-height hypotheses instead of elevation angles")
+    ap.add_argument("--no-jfe", action="store_true", help="ablation: no Jacobian Footprint Encoding")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -90,7 +93,7 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
-    cfg = MapperConfig(backbone=args.backbone)
+    cfg = MapperConfig(backbone=args.backbone, anchors=args.anchors, jfe=not args.no_jfe)
     run = RunDir(args.run, "train_m1", {"args": vars(args), "model": asdict(cfg)})
     model = Mapper(cfg).to(dev)
     if args.init:

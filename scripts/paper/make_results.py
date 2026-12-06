@@ -5,7 +5,8 @@
                                        [--odo NAME] [--realcams NAME]
 
 Each argument names a solution directory (runs/eval/<suite>/<NAME>) or a file stem; by default the newest one
-is used.  Missing results fall back to "pending" tables, so the paper always builds.
+is used, except matched-step ablation snapshots (<run>_s<step>), which appear only in the ablation tables.
+Missing results fall back to "pending" tables, so the paper always builds.
 The generated file is git-ignored: results are derived from licensed data and stay on the compute host.
 """
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -28,12 +30,22 @@ CLS = [("drivable", "drv"), ("lane-line", "lane"), ("crosswalk", "xwalk"), ("arr
 MODE_NAME = {"m1": "Mode 1 (single frame)", "m2": "Mode 2 (learned filter)", "m3": "Mode 3 (aggregation)"}
 
 
+ABL = re.compile(r"_s\d+$")          # matched-step ablation snapshots (<run>_s<step>): never main-table results
+
+
+def main_results(d: Path) -> list[Path]:
+    """results.json of the main solutions in suite dir d, oldest first (ablation snapshots excluded)."""
+    if not d.exists():
+        return []
+    return sorted((p for p in d.glob("*/results.json") if not ABL.search(p.parent.name)), key=lambda p: p.stat().st_mtime)
+
+
 def newest(suite: str, name: str | None) -> dict | None:
     d = EVAL / suite
     if name:
         p = d / name / "results.json"
         return json.loads(p.read_text()) if p.exists() else None
-    cands = sorted(d.glob("*/results.json"), key=lambda p: p.stat().st_mtime) if d.exists() else []
+    cands = main_results(d)
     return json.loads(cands[-1].read_text()) if cands else None
 
 
@@ -47,7 +59,7 @@ def merged(suite: str, names: str | None) -> dict | None:
     else:
         res = []
         if d.exists():
-            allr = [json.loads(p.read_text()) for p in sorted(d.glob("*/results.json"), key=lambda p: p.stat().st_mtime)]
+            allr = [json.loads(p.read_text()) for p in main_results(d)]
             for kind in ("m1", "m2"):
                 k = [r for r in allr if r.get("kind") == kind]
                 if k:
@@ -287,6 +299,49 @@ def main():
                                                r"model & step & A mIoU & A imag. & B mIoU & B imag.", abl)))
     else:
         L.append(macro("ResTabAblation", pending("tab:ablation", "Ablations: map prior and cross-rig training.")))
+
+    # ------------------------------------------------------------------ geometry ablations (rig variants, real rigs)
+    def snap(suite: str, run: str):
+        """Newest-step matched snapshot <run>_s<step> of a suite -> (results, step) or (None, None)."""
+        d = EVAL / suite
+        pat = re.compile(rf"^{re.escape(run)}_s(\d+)$")
+        hits = sorted(((int(mm.group(1)), p) for p in (d.glob("*/results.json") if d.exists() else [])
+                       if (mm := pat.match(p.parent.name))), key=lambda t: t[0])
+        return (json.loads(hits[-1][1].read_text()), hits[-1][0]) if hits else (None, None)
+
+    lens = ("res_0.5", "res_0.75", "res_1.33", "pinhole_100", "pinhole_70", "equidistant_120", "tele_only_35")
+    pitch = ("pitch_+4", "pitch_-4")
+    geo = []
+    for run, desc in (("m1_v1", "full model"), ("m1_nojfe", "without footprint encoding (JFE)"),
+                      ("m1_metricz", "metric height hypotheses"), ("m1_noprior", "without map prior")):
+        ag_r, st = snap("agnostic", run)
+        rc_r, st2 = snap("realcams", run)
+        if not ag_r and not rc_r:
+            continue
+        cells = ["--"] * 5
+        if ag_r:
+            V = {k: vv["modes"]["m1"]["mIoU"] for k, vv in ag_r["variants"].items()}
+            nom = V.get("nominal")
+            ret = {k: v / nom for k, v in V.items() if k != "nominal"} if nom else {}
+            mean = lambda ks: (sum(ret[k] for k in ks if k in ret) / sum(k in ret for k in ks)
+                               if any(k in ret for k in ks) else None)
+            cells = [pct(nom), pct(mean(lens)), pct(mean(pitch)), pct(mean(tuple(ret))),
+                     pct(min(ret.values()) if ret else None)]
+        for v in ("real_3", "real_7"):
+            s = rc_r["variants"].get(v, {}).get("modes", {}).get("m1") if rc_r else None
+            cells.append(pct(s["mIoU"]) if s else "--")
+        geo.append(f"{desc} & {st or st2} & " + " & ".join(cells) + r"\\")
+    if geo:
+        cap = ("Geometry ablations at matched training steps (same LR schedule, Mode 1). nominal = mIoU on the "
+               "recorded rig; retained = mIoU relative to nominal, averaged over the seven lens/resolution variants, "
+               "the two pitch variants ($\\pm4^\\circ$) and all fifteen variants of Table~\\ref{tab:agnostic}, and its "
+               "minimum; real 3/7 = mIoU on the recorded 3- and 7-camera rigs. All in \\%.")
+        L.append(macro("ResTabAblGeo", table(
+            "tab:ablgeo", cap, "lrrrrrrrr",
+            r"model & step & nominal & lens/res. & pitch & all & worst & real 3 & real 7", geo, star=True)))
+    else:
+        L.append(macro("ResTabAblGeo", pending("tab:ablgeo", "Geometry ablations: footprint encoding and "
+                                                              "elevation hypotheses.")))
 
     L.append(macro("ResDiscussion", ""))
     OUT.parent.mkdir(parents=True, exist_ok=True)
