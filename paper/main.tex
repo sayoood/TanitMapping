@@ -273,9 +273,11 @@ deviation. The memory is re-warped with $T_{t,t-1}\exp(\delta)$.
 \item \emph{Update}: ConvGRUs~\citep{ballas2016convgru} initialised to ``keep memory, add evidence'' fuse
 $\hat S$ with the lifted evidence. The BEV network decodes the updated memory.
 \end{enumerate}
-Training unrolls 6 frames with odometry corruption (Gaussian per-step noise proportional to motion plus 10\%
-outlier jumps) and supervises the correction with a Gaussian negative log-likelihood against the true relative
-pose.
+Training runs 18-frame sequences (frame steps of 0.1--0.3\,s) as three chunks of truncated back-propagation:
+the memory carries across chunks and the gradient is cut between them. The filter thus learns to keep a useful
+state beyond the gradient horizon, as it must at test time, where it runs over whole drives. Odometry is
+corrupted with Gaussian per-step noise proportional to the motion plus 10\% outlier jumps. The correction is
+supervised with a Gaussian negative log-likelihood against the true relative pose.
 
 \subsection{Mode 3: algorithmic aggregation}
 \label{sec:mode3}
@@ -314,7 +316,10 @@ For a fixed vehicle the calibration is constant, so \emph{rig compilation} (a fe
 every calibration-only quantity into constants: sampling grids, validity masks, footprint densities and even
 the descriptor MLP outputs. The runtime graph is then image encoder $\to$ grid sampling $\to$ set pooling
 $\to$ BEV network. It is exported to ONNX and compiled to a TensorRT~\citep{nvidia_tensorrt} FP16 engine
-per rig. A new rig needs a new rig compilation and engine build, never retraining.
+per rig. Mode~2 is exported the same way as one recurrent step: the state tensors and the odometry increment
+are engine inputs and outputs, and the SE(2) inverse inside the warps is written in closed form. Both deployment
+graphs reproduce the training graphs to float precision (Table~\ref{tab:props}). A new rig needs a new rig
+compilation and engine build, never retraining.
 
 % =====================================================================================================
 \section{Theory}

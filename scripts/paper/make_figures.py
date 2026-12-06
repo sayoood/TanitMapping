@@ -95,15 +95,17 @@ def fig_agnostic(ag):
 def fig_latency(lat):
     res = lat["results"]
     ns = sorted(res, key=int)
-    series = [("M1 eager BF16", lambda r: r["m1_eager_bf16"]["p50_ms"], "#257de0"),
-              ("M1 TensorRT FP16", lambda r: r.get("m1_trt_fp16", {}).get("p50_ms", np.nan), "#00b894"),
-              ("M2 eager BF16", lambda r: r["m2_eager_bf16"]["p50_ms"], "#f47230")]
+    # hue = mode (same entity colours as every other figure), lightness = engine (light = eager, full = TensorRT)
+    series = [("Mode 1 eager BF16", lambda r: r["m1_eager_bf16"]["p50_ms"], "#9dc8f7"),
+              ("Mode 1 TensorRT FP16", lambda r: r.get("m1_trt_fp16", {}).get("p50_ms", np.nan), MODE_COL["m1"]),
+              ("Mode 2 eager BF16", lambda r: r["m2_eager_bf16"]["p50_ms"], "#f9b994"),
+              ("Mode 2 TensorRT FP16", lambda r: r.get("m2_trt_fp16", {}).get("p50_ms", np.nan), MODE_COL["m2"])]
     fig, ax = plt.subplots(figsize=(3.4, 2.3))
-    w = 0.26
+    w = 0.2
     x = np.arange(len(ns))
     for j, (name, f, col) in enumerate(series):
         vals = [f(res[n]) for n in ns]
-        ax.bar(x + (j - 1) * w, vals, width=w - 0.03, color=col, label=name)
+        ax.bar(x + (j - 1.5) * w, vals, width=w - 0.03, color=col, label=name)
     ax.axhline(100, color=INK2, lw=0.8)
     ax.annotate("100 ms budget", (x[-1] + 0.45, 100), xytext=(0, 3), textcoords="offset points", ha="right",
                 fontsize=7, color=INK2)

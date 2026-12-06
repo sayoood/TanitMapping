@@ -202,21 +202,24 @@ def main():
         rows = []
         for n, r in sorted(lat["results"].items(), key=lambda kv: int(kv[0])):
             trt = r.get("m1_trt_fp16", {})
+            trt2 = r.get("m2_trt_fp16", {})
             if n == "1":
                 one_trt = num(trt.get("p50_ms")) if "p50_ms" in trt else "--"
-                m2_one = num(r.get("m2_eager_bf16", {}).get("p50_ms"))
+                m2_one = (num(trt2["p50_ms"]) if "p50_ms" in trt2 else num(r.get("m2_eager_bf16", {}).get("p50_ms")))
             rows.append(" & ".join([n, num(r.get("rig_compile_ms")), num(r["m1_eager_bf16"]["p50_ms"]),
                                     num(trt.get("p50_ms")) if "p50_ms" in trt else "--",
                                     num(trt.get("p95_ms")) if "p95_ms" in trt else "--",
                                     num(r["m2_eager_bf16"]["p50_ms"]),
+                                    num(trt2.get("p50_ms")) if "p50_ms" in trt2 else "--",
                                     num(r["m1_eager_bf16"]["peak_GB"], "{:.2f}"),
                                     pct(trt.get("argmax_agreement")) if "argmax_agreement" in trt else "--"]) + r"\\")
         cap = (f"Latency on {esc(lat['device'])} (MAXN), images {lat['image'][0]}$\\times${lat['image'][1]} per "
                f"camera (geometric ground band), solution \\texttt{{{esc(lat['name'])}}}. p50/p95 in ms; agreement = "
-               f"argmax agreement of the TensorRT FP16 engine with the PyTorch model.")
+               f"argmax agreement of the Mode-1 TensorRT FP16 engine with the PyTorch model.")
         L.append(macro("ResTabLatency", table(
-            "tab:latency", cap, "rrrrrrrr",
-            r"cams & rig comp. & M1 eager & M1 TRT p50 & p95 & M2 eager & peak GB & agree.", rows)))
+            "tab:latency", cap, "rrrrrrrrr",
+            r"cams & rig comp. & M1 eager & M1 TRT p50 & p95 & M2 eager & M2 TRT & peak GB & agree.", rows,
+            star=True)))
     else:
         L.append(macro("ResTabLatency", pending("tab:latency", "Latency and memory on Jetson Thor.")))
     L.append(macro("ResLatOneTRT", one_trt))
@@ -229,8 +232,11 @@ def main():
                 f"(b) non-interference & max $|\\Delta$logit$|$ & {pr['P1b_noninterference_max_abs_logit_diff']:.1e}\\\\",
                 f"(c) locality & cells changed outside footprint & {pr['P1c_changed_outside_footprint']} of "
                 f"{pr['P1c_changed_cells']} changed\\\\",
-                f"rig compilation & max $|\\Delta$logit$|$ deploy vs.\\ train & "
+                f"rig compilation (Mode 1) & max $|\\Delta$logit$|$ deploy vs.\\ train & "
                 f"{pr['P2_deploy_vs_train_max_abs_logit_diff']:.1e}\\\\"]
+        if "P3_m2_deploy_vs_step_max_abs_logit_diff" in pr:
+            rows.append(f"Mode-2 deploy step & max $|\\Delta$logit$|$ deploy vs.\\ train & "
+                        f"{pr['P3_m2_deploy_vs_step_max_abs_logit_diff']:.1e}\\\\")
         for n, h in sorted(pr.get("view_count_hist", {}).items(), key=lambda kv: int(kv[0])):
             tot = sum(h.values())
             dist = ", ".join(f"{k}:{100 * c / tot:.0f}\\%" for k, c in sorted(h.items(), key=lambda kv: int(kv[0])))
