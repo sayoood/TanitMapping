@@ -81,6 +81,8 @@ def main():
     ap.add_argument("--refresh-every", type=int, default=1000)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--snapshot-every", type=int, default=8000, help="keep EMA snapshots for matched-step ablations")
+    ap.add_argument("--stop-at", type=int, default=0, help="stop early but keep the --steps LR schedule (ablations)")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -194,6 +196,13 @@ def main():
             if step % args.ckpt_every == 0 or step == args.steps:
                 run.save({"model": model.state_dict(), "ema": ema.model.state_dict(), "opt": opt.state_dict(),
                           "step": step, "best": best, "cfg": asdict(cfg)}, "ckpt_last.pt")
+            if args.snapshot_every and step % args.snapshot_every == 0:
+                run.save({"ema": ema.model.state_dict(), "step": step, "cfg": asdict(cfg)}, f"ckpt_s{step}.pt")
+            if args.stop_at and step >= args.stop_at:
+                run.save({"ema": ema.model.state_dict(), "step": step, "cfg": asdict(cfg)}, f"ckpt_s{step}.pt")
+                run.progress(step, args.steps, status="done", best_mIoU=best)
+                run.log({"event": "stopped_early", "step": step, "best_mIoU": best})
+                return
     run.progress(step, args.steps, status="done", best_mIoU=best)
     run.log({"event": "done", "best_mIoU": best})
 

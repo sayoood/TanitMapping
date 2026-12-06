@@ -108,10 +108,10 @@ def main():
     ema = EMA(model, 0.999)
     object.__setattr__(model, "_fwd", torch.compile(model))
     cw = torch.tensor(class_weights(), device=dev)
-    ds = GTFrameDataset("train", stride=2)
+    ds = GTFrameDataset("train", stride=2, part="train")              # hold-out clips excluded
     dl = DataLoader(ds, batch_size=args.bs, shuffle=True, num_workers=args.workers, drop_last=True,
                     persistent_workers=True, prefetch_factor=4)
-    vds = GTFrameDataset("eval", stride=40)
+    vds = GTFrameDataset("train", stride=20, part="val")             # selection never touches eval
     vdl = DataLoader(vds, batch_size=args.bs, shuffle=False, num_workers=2)
     gen = torch.Generator().manual_seed(args.seed)
     run.log({"event": "start", "items": len(ds)})

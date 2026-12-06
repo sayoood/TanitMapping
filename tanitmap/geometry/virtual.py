@@ -116,7 +116,7 @@ def sample_virtual_rig(src: dict, n_virtual: int, width: int, height: int, gen: 
     max_theta = torch.where(kind_eqd, torch.full_like(hf, 1.75), max_theta)
     # extrinsics: rotate the source camera about its own centre in the rig frame, optional translation
     Rs = src["T"][:, :1, :3, :3].expand(B, nv, 3, 3)
-    Rp = _rot("z", torch.deg2rad(yaw)) @ _rot("y", torch.deg2rad(-pitch))   # rig-frame yaw, then pitch (down +)
+    Rp = _rot("z", torch.deg2rad(yaw)) @ _rot("y", torch.deg2rad(-pitch))   # rig-frame yaw, then pitch (positive = up)
     Rc = _rot("z", torch.deg2rad(roll))                                       # roll about the optical axis (cam z)
     R = Rp @ Rs @ Rc
     t = src["T"][:, :1, :3, 3].expand(B, nv, 3).clone()
@@ -197,7 +197,7 @@ def fixed_virtual_rig(src: dict, spec: dict) -> dict:
     """Deterministic virtual rig for evaluation (agnosticism suites).
 
     spec: model in {pinhole, equidistant, ftheta}, hfov (deg), width (px), yaws (list of deg, one per camera),
-          pitch / roll (deg, applied to every camera), t (metres [dx, dy, dz]), crop_ratio (rows / width).
+          pitch (deg, positive = up) / roll (deg), applied to every camera, t (metres [dx, dy, dz]), crop_ratio (rows / width).
     """
     B = src["T"].shape[0]
     dev, dt = src["T"].device, src["T"].dtype

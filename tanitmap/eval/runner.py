@@ -151,11 +151,18 @@ def noisy_odometry(T_world: torch.Tensor, level: float, seed: int) -> torch.Tens
 
 
 def coverage02(model_m1: Mapper, x: dict, geo4: dict | None = None) -> torch.Tensor:
-    """(B, 500, 300) bool: GT-window cells seen by at least one camera at ground level now (0.4 m geometry)."""
+    """(B, 500, 300) bool: GT-window cells seen by at least one camera at ground level now (0.4 m geometry).
+    For re-rendered (virtual) cameras, image regions without source pixels do not count as seen."""
     geo = geo4 if geo4 is not None else model_m1.lift4.geometry(
-        x["rig"], (-(-x["images"].shape[-2] // 4), -(-x["images"].shape[-1] // 4)))
+        x["rig"], (x["images"].shape[-2] // 4, x["images"].shape[-1] // 4))
     K = geo["valid"].shape[2]
-    v = geo["valid"][:, :, K // 2].any(1).view(-1, 1, 256, 160).float()           # z = 0 anchor
+    val = geo["valid"][:, :, K // 2]                                                 # (B, N, P), z = 0 anchor
+    if x.get("pix_valid") is not None:
+        pv = x["pix_valid"].flatten(0, 1).float()                                    # (BN, 1, H, W)
+        g = geo["grid"][:, :, K // 2].flatten(0, 1)[:, None].float()                 # (BN, 1, P, 2)
+        s = F.grid_sample(pv, g, mode="bilinear", padding_mode="zeros", align_corners=False)
+        val = val & (s.view(val.shape) > 0.5)
+    v = val.any(1).view(-1, 1, 256, 160).float()
     v = F.interpolate(v, scale_factor=2, mode="nearest")[:, 0]
     return crop_gt(v) > 0.5
 
@@ -181,7 +188,10 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
     variants = suite.get("variants") or {"nominal": None}
     multicam = sorted({c for v in variants.values() if v for c in v.get("real_cams", []) + v.get("dt_cams", [])})
     recs = (available_multicam(suite.get("split", "eval"), multicam) if multicam
-            else available(suite.get("split", "eval")))[:: suite.get("clip_stride", 1)]
+            else available(suite.get("split", "eval")))
+    if suite.get("rig"):                                           # cross-rig experiments: one mounting variant
+        recs = [r for r in recs if r.rig == suite["rig"]]
+    recs = recs[:: suite.get("clip_stride", 1)]
     if max_clips:
         recs = recs[:max_clips]
     noise_levels = suite.get("odo_noise_sweep") or [suite.get("odo_noise", 0.0)]
@@ -341,7 +351,7 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                                        for p in seq[m]])
                     for t in range(1, preds.shape[0]):
                         rel = torch.linalg.inv(T_true[t]) @ T_true[t - 1]
-                        tc[m].add(preds[t - 1], preds[t], rel, seens[t])
+                        tc[m].add(preds[t - 1], preds[t], rel, seens[t] & seens[t - 1])   # same cells as the label ceiling
                 for t in range(1, labs.shape[0]):
                     rel = torch.linalg.inv(T_true[t]) @ T_true[t - 1]
                     tc_gt.add(labs[t - 1], labs[t], rel, seens[t] & seens[t - 1])

@@ -70,7 +70,8 @@ def main():
     ap.add_argument("--init", required=True)
     ap.add_argument("--steps", type=int, default=15000)
     ap.add_argument("--bs", type=int, default=3)
-    ap.add_argument("--len", type=int, default=6)
+    ap.add_argument("--len", type=int, default=6, help="frames per truncated-BPTT chunk")
+    ap.add_argument("--chunks", type=int, default=3, help="chunks per sequence; the memory carries across chunks")
     ap.add_argument("--lr", type=float, default=1.5e-4)
     ap.add_argument("--bb-lr-mult", type=float, default=0.05)
     ap.add_argument("--warmup", type=int, default=500)
@@ -109,7 +110,7 @@ def main():
         opt.load_state_dict(s["opt"])
         step = s["step"]
     cw = torch.tensor(class_weights(), device=dev)
-    ds = SequenceDataset("train", length=args.len, steps=(1, 2, 3), recs=train_val_split(available("train"))[0],
+    ds = SequenceDataset("train", length=args.len * args.chunks, steps=(1, 2, 3), recs=train_val_split(available("train"))[0],
                          windows_per_clip=8)
     dl = DataLoader(ds, batch_size=args.bs, shuffle=True, num_workers=args.workers, drop_last=True,
                     persistent_workers=True, prefetch_factor=2, collate_fn=None)
@@ -123,66 +124,71 @@ def main():
         for b in dl:
             if step >= args.steps:
                 break
-            lr = cosine_lr(step, args.steps, args.warmup, args.lr)
-            for g in opt.param_groups:
-                g["lr"] = lr * g["lr_mult"]
-            L = b["img"].shape[1]
+            Ltot = b["img"].shape[1]
+            Lc = args.len                                                 # frames per truncated-BPTT chunk
             P = b["pose"].to(dev).double()
-            T_true = rel_pose(P).float()                                  # (B, L, 3, 3)
+            T_true = rel_pose(P).float()                                  # (B, Ltot, 3, 3)
             dt = (b["t_us"][:, 1:] - b["t_us"][:, :-1]).float().to(dev) / 1e6
             dt = torch.cat([torch.zeros_like(dt[:, :1]), dt], 1)
             seq_seed = int(torch.randint(1 << 30, (1,), generator=gen))
             state = None
-            losses, pose_l = [], []
             mirrored = None
-            for t in range(L):
-                bt = {k: v[:, t] for k, v in b.items() if torch.is_tensor(v) and v.ndim >= 2 and v.shape[1] == L}
-                g_t = torch.Generator().manual_seed(seq_seed)             # same rig / ISP / mirror for the sequence
-                x = prepare(bt, dev, train=True, aug=aug, gen=g_t)
-                if mirrored is None:
-                    mirrored = x["mirrored"]
-                Tt = T_true[:, t]
-                M = torch.diag(torch.tensor([1.0, -1.0, 1.0], device=dev))
-                Tt = torch.where(mirrored.view(-1, 1, 1), M @ Tt @ M, Tt)
-                Tn = noisy(Tt, gen, args.noise) if t > 0 else None
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    out, state = model.step(x["images"], x["rig"], state, Tn, dt[:, t], x["pix_valid"])
-                Lm = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw)
-                w_t = 0.5 + 0.5 * t / max(1, L - 1)
-                losses.append(w_t * Lm["loss"])
-                if t > 0 and "dpose" in state:
-                    target = se2_params(Tt @ torch.linalg.inv(Tn))
-                    mu, ls = state["dpose"], state["dpose_logstd"]
-                    scale = torch.tensor([1.0, 1.0, 20.0], device=dev)     # 1 rad ~ 20 m in the loss
-                    nll = (0.5 * ((target - mu) * scale / ls.exp()) ** 2 + ls).mean()
-                    pose_l.append(nll)
-                    agg["pose_err_m"] = agg.get("pose_err_m", 0.0) + float((target[:, :2] - mu[:, :2]).norm(dim=-1).mean())
-                    agg["noise_m"] = agg.get("noise_m", 0.0) + float(target[:, :2].norm(dim=-1).mean())
-                    agg["n_pose"] = agg.get("n_pose", 0) + 1
-            loss = torch.stack(losses).sum() / L + args.w_pose * torch.stack(pose_l).mean()
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            ema.update(model, step)
-            step += 1
-            agg["loss"] = agg.get("loss", 0.0) + float(loss)
-            agg["n"] = agg.get("n", 0) + 1
-            if step % 25 == 0:
-                dtm = time.time() - t_last
-                t_last = time.time()
-                rec = {"step": step, "lr": lr, "loss": agg["loss"] / agg["n"], "gnorm": float(gn), "it_s": 25 / dtm,
-                       "mem_GB": torch.cuda.max_memory_allocated() / 1e9}
-                if agg.get("n_pose"):
-                    rec["pose_err_m"] = agg["pose_err_m"] / agg["n_pose"]
-                    rec["noise_m"] = agg["noise_m"] / agg["n_pose"]
-                run.log(rec)
-                run.progress(step, args.steps, loss=rec["loss"])
-                agg = {}
-            if step % args.ckpt_every == 0 or step == args.steps:
-                run.save({"model": model.state_dict(), "ema": ema.model.state_dict(), "opt": opt.state_dict(),
-                          "step": step, "cfg": asdict(cfg)}, "ckpt_last.pt")
-                run.save({"ema": ema.model.state_dict(), "step": step, "cfg": asdict(cfg)}, "ckpt_best.pt")
+            M = torch.diag(torch.tensor([1.0, -1.0, 1.0], device=dev))
+            for c0 in range(0, Ltot, Lc):                                 # the state runs on across chunks
+                if step >= args.steps:
+                    break
+                lr = cosine_lr(step, args.steps, args.warmup, args.lr)
+                for g in opt.param_groups:
+                    g["lr"] = lr * g["lr_mult"]
+                if state is not None:                                     # truncate the gradient, keep the memory
+                    state = {k: (v.detach() if torch.is_tensor(v) else v) for k, v in state.items()}
+                losses, pose_l = [], []
+                for t in range(c0, min(Ltot, c0 + Lc)):
+                    bt = {k: v[:, t] for k, v in b.items() if torch.is_tensor(v) and v.ndim >= 2 and v.shape[1] == Ltot}
+                    g_t = torch.Generator().manual_seed(seq_seed)         # same rig / ISP / mirror for the sequence
+                    x = prepare(bt, dev, train=True, aug=aug, gen=g_t)
+                    if mirrored is None:
+                        mirrored = x["mirrored"]
+                    Tt = torch.where(mirrored.view(-1, 1, 1), M @ T_true[:, t] @ M, T_true[:, t])
+                    Tn = noisy(Tt, gen, args.noise) if t > 0 else None
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        out, state = model.step(x["images"], x["rig"], state, Tn, dt[:, t], x["pix_valid"])
+                    Lm = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw)
+                    losses.append((0.5 + 0.5 * t / max(1, Ltot - 1)) * Lm["loss"])
+                    if t > 0 and "dpose" in state:
+                        target = se2_params(Tt @ torch.linalg.inv(Tn))
+                        mu, ls = state["dpose"], state["dpose_logstd"]
+                        scale = torch.tensor([1.0, 1.0, 20.0], device=dev)  # 1 rad ~ 20 m in the loss
+                        pose_l.append((0.5 * ((target - mu) * scale / ls.exp()) ** 2 + ls).mean())
+                        agg["pose_err_m"] = agg.get("pose_err_m", 0.0) + float((target[:, :2] - mu[:, :2]).norm(dim=-1).mean())
+                        agg["noise_m"] = agg.get("noise_m", 0.0) + float(target[:, :2].norm(dim=-1).mean())
+                        agg["n_pose"] = agg.get("n_pose", 0) + 1
+                loss = torch.stack(losses).mean()
+                if pose_l:
+                    loss = loss + args.w_pose * torch.stack(pose_l).mean()
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                ema.update(model, step)
+                step += 1
+                agg["loss"] = agg.get("loss", 0.0) + float(loss.detach())
+                agg["n"] = agg.get("n", 0) + 1
+                if step % 25 == 0:
+                    dtm = time.time() - t_last
+                    t_last = time.time()
+                    rec = {"step": step, "lr": lr, "loss": agg["loss"] / agg["n"], "gnorm": float(gn), "it_s": 25 / dtm,
+                           "mem_GB": torch.cuda.max_memory_allocated() / 1e9, "seq_len": Ltot, "chunk": Lc}
+                    if agg.get("n_pose"):
+                        rec["pose_err_m"] = agg["pose_err_m"] / agg["n_pose"]
+                        rec["noise_m"] = agg["noise_m"] / agg["n_pose"]
+                    run.log(rec)
+                    run.progress(step, args.steps, loss=rec["loss"])
+                    agg = {}
+                if step % args.ckpt_every == 0 or step == args.steps:
+                    run.save({"model": model.state_dict(), "ema": ema.model.state_dict(), "opt": opt.state_dict(),
+                              "step": step, "cfg": asdict(cfg)}, "ckpt_last.pt")
+                    run.save({"ema": ema.model.state_dict(), "step": step, "cfg": asdict(cfg)}, "ckpt_best.pt")
     run.progress(step, args.steps, status="done")
     run.log({"event": "done"})
 

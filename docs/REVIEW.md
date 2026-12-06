@@ -29,3 +29,22 @@ correctness and training quality. Every finding is listed with its fix and how t
 | Eval fairness | Mode 2 and Mode 3 drew different odometry-noise realisations | One noisy trajectory per clip and noise level, shared by both | Code review, smoke test |
 | Eval | Mode 2 had no trajectory error (ATE) | Integrate the corrected relative poses and report raw vs. corrected ATE | Smoke test |
 | Tooling | Registry listed results whose folders were removed; map-prior checkpoints were offered for inference | Filters in the API | Code review |
+
+## Round 2: independent code review (fresh reader, static) and fixes
+
+An independent reviewer read the geometry, model, data, training, aggregation and evaluation code without access
+to round 1's conclusions. No sign or axis error was found in projection, mirroring, warping, pose composition or
+raster conventions. The checked-and-correct list covers 30 items, including `project`/`unproject`, `mirror`,
+`warp_bev`, the Mode-2 pose target vs. model composition, `FrozenLift`, the aggregator canvas layout and the ATE
+integration.
+
+| Severity | Finding | Fix | Verified by |
+|---|---|---|---|
+| High | Mode 3: the world canvas (204.8 m) re-centred on the rig position, but the window reaches 100 m ahead. The far 40 to 100 m could fall outside the canvas, read back as empty and depress Mode-3 far-range scores | Re-centre on the window centre whenever a window corner comes within 8 m of the canvas edge | Synthetic 220 m curved drive with and without registration: 100 % of window cells carry evidence in every frame |
+| Medium | Stage-0 prior selected its checkpoint on the eval split and trained on the Mode-1/2 hold-out clips | `GTFrameDataset(part=...)`: the prior trains on the train half and validates on the hold-out | Code. Current run `prior_v1`: hold-out score rises monotonically (0.392, 0.418, 0.433 at 2k/4k/6k), so best equals last and the selection had no effect (re-checked at the end of the run) |
+| Medium | Imagination mask ignored the validity of re-rendered pixels: black regions of virtual cameras counted as seen | `coverage02` samples `pix_valid` at the z=0 anchor | Code |
+| Medium | Feature-grid size used ceil(W/8), but the ConvNeXt stem and downsamplers floor; widths not divisible by 8 occurred in the training resize path (up to one stride-8 cell of drift at the right edge) | Geometry uses floor sizes, and training resizes snap the width to the 32-px grid with an identical x/y scale | Property tests unchanged (pass) |
+| Medium | Mode 2 trained on 6-frame sequences but is evaluated over whole 200-frame clips | Truncated BPTT: 18-frame sequences in 3 chunks; the memory carries across chunks, gradients are cut | Smoke run |
+| Low | Temporal consistency of predictions and its label ceiling used different cell sets | Both use cells labelled in both frames | Code |
+| Low | Registration overlap guard looked at a corner candidate | Uses the identity candidate | Code |
+| Low | Virtual pitch comment said "down +"; positive pitch looks up | Comment corrected (both signs are evaluated, so results are unaffected) | Code |

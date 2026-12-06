@@ -29,6 +29,9 @@ SUITES: dict[str, dict] = {
                                  "camera_cross_right_120fov"], "dt_cams": _ALL7, "max_dt_ms": 20.0},
         "real_7": {"real_cams": _ALL7, "dt_cams": _ALL7, "max_dt_ms": 20.0},
     }},
+    # cross-rig: the two front-camera mounting variants of the corpus, scored separately (Mode 1, 5 Hz)
+    "xrig_A": {"split": "eval", "rig": "A", "clip_stride": 1, "frame_stride": 2, "modes": ["m1"]},
+    "xrig_B": {"split": "eval", "rig": "B", "clip_stride": 1, "frame_stride": 2, "modes": ["m1"]},
     # camera-agnosticism (Mode 1, 2 Hz)
     "agnostic": {"split": "eval", "clip_stride": 2, "frame_stride": 5, "modes": ["m1"], "variants": {
         "nominal": None,

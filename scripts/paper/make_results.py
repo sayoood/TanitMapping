@@ -261,6 +261,27 @@ def main():
     else:
         L.append(macro("ResTabOdo", pending("tab:odo", "Ego-motion correction under odometry noise.")))
 
+    # ------------------------------------------------------------------ ablations (matched steps)
+    abl = []
+    for run, desc in (("m1_v1", "full recipe (prior init, rigs A+B)"), ("m1_noprior", "no map prior (rigs A+B)"),
+                      ("m1_rigA", "prior init, rig A only")):
+        cells = []
+        for suite in ("xrig_A", "xrig_B"):
+            hits = sorted((EVAL / suite).glob(f"{run}_s*/results.json")) if (EVAL / suite).exists() else []
+            r = json.loads(hits[-1].read_text()) if hits else None
+            s = r["variants"]["nominal"]["modes"]["m1"] if r else None
+            cells += [pct(s["mIoU"]) if s else "--", pct(s["imagination"]["mIoU"]) if s else "--"]
+            step = hits[-1].parent.name.split("_s")[-1] if hits else "--"
+        if any(c != "--" for c in cells):
+            abl.append(f"{desc} & {step} & " + " & ".join(cells) + r"\\")
+    if abl:
+        cap = ("Ablations at matched training steps (same LR schedule). Rig A and rig B are the two front-camera "
+               "mounting variants of the corpus; the rig-A-only model never saw rig B. mIoU and imagination mIoU in \\%.")
+        L.append(macro("ResTabAblation", table("tab:ablation", cap, "lrrrrr",
+                                               r"model & step & A mIoU & A imag. & B mIoU & B imag.", abl)))
+    else:
+        L.append(macro("ResTabAblation", pending("tab:ablation", "Ablations: map prior and cross-rig training.")))
+
     L.append(macro("ResDiscussion", ""))
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text("\n".join(L) + "\n")

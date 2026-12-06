@@ -503,6 +503,33 @@ gives a natural cross-rig test. The other six surround cameras are used only for
 batch 8, AdamW, cosine schedule, EMA of the weights~\citep{polyak1992averaging}. Stage~2 (Mode~2):
 \ResMtwoSteps\ steps on 6-frame sequences. Everything runs on one Jetson Thor.
 
+\newcommand{\PrivFig}[2]{\IfFileExists{figures/private/#1.pdf}{\includegraphics[width=#2]{figures/private/#1.pdf}}%
+{\fbox{\parbox[c][2.2cm][c]{#2}{\centering\small\emph{#1: results pending}}}}}
+
+\begin{figure*}[t]
+\centering
+\PrivFig{modes}{0.98\textwidth}
+\caption{\textbf{Mode 1 vs.\ Mode 2 vs.\ Mode 3} on the held-out set: map quality, temporal consistency and
+imagination quality (cells no camera sees at time $t$). Values are in Table~\ref{tab:main}.}
+\label{fig:modes}
+\end{figure*}
+
+\begin{figure}[t]
+\centering
+\PrivFig{range}{0.49\linewidth}\hfill\PrivFig{reliability}{0.42\linewidth}\\[2mm]
+\PrivFig{latency}{0.49\linewidth}\hfill\PrivFig{odometry}{0.49\linewidth}
+\caption{Top: mIoU by range band and reliability diagram. Bottom: latency on Jetson Thor for 1/3/7 cameras with
+the 100\,ms budget, and trajectory error of raw vs.\ corrected odometry under increasing odometry noise.}
+\label{fig:panels}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\PrivFig{agnostic}{0.9\linewidth}
+\caption{Camera agnosticism: mIoU retained on 16 rig variants never seen as such in training (Table~\ref{tab:agnostic}).}
+\label{fig:agnostic}
+\end{figure}
+
 \ResTabMain
 \ResTabRange
 \ResTabAgnostic
@@ -510,6 +537,15 @@ batch 8, AdamW, cosine schedule, EMA of the weights~\citep{polyak1992averaging}.
 \ResTabLatency
 \ResTabProps
 \ResTabOdo
+\ResTabAblation
+
+\begin{figure}[t]
+\centering
+\PrivFig{curves}{0.7\linewidth}
+\caption{Data efficiency of the label-only map prior: hold-out mIoU during Mode-1 training with and without
+Stage~0, under the same learning-rate schedule.}
+\label{fig:curves}
+\end{figure}
 
 \ResDiscussion
 

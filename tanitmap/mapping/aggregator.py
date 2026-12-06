@@ -56,15 +56,23 @@ class WorldAggregator:
         self.rel = torch.exp(-x[..., 0] / cfg.range_tau)           # (500, 300)
 
     # ------------------------------------------------------------------ canvas coordinates
-    def _ensure(self, xy_world: torch.Tensor):
+    def _ensure(self, T_world_rig: torch.Tensor, margin: float = 8.0):
+        """Keep the whole ego window (x 0..100 m, y +-30 m) inside the canvas.  The canvas is re-centred on the
+        window centre (50 m ahead), not on the rig: centring on the rig would leave the far half of the window
+        outside a 204.8 m canvas after ~5 m of travel."""
         S, r = self.cfg.size, self.cfg.res
-        c = xy_world.double()
+        T = T_world_rig.double()
+        corners = torch.tensor([[WIN.x_min, -WIN.y_half], [WIN.x_min, WIN.y_half], [WIN.x_max, -WIN.y_half],
+                                [WIN.x_max, WIN.y_half]], dtype=torch.float64, device=T.device)
+        cw = corners @ T[:2, :2].T + T[:2, 2]
+        c = (torch.tensor([(WIN.x_min + WIN.x_max) / 2, 0.0], dtype=torch.float64, device=T.device)
+             @ T[:2, :2].T + T[:2, 2])
         if self.origin is None:
-            self.origin = (c - S * r / 2).floor()
+            self.origin = ((c - S * r / 2) / r).floor() * r
             return
-        lo = self.origin + 0.15 * S * r
-        hi = self.origin + 0.85 * S * r
-        if bool(((c < lo) | (c > hi)).any()):
+        lo = self.origin + margin
+        hi = self.origin + S * r - margin
+        if bool(((cw < lo) | (cw > hi)).any()):
             new_origin = ((c - S * r / 2) / r).floor() * r
             shift = ((new_origin - self.origin) / r).round().long()            # cells
             self.A = _shift(self.A, -int(shift[1]), -int(shift[0]))
@@ -122,7 +130,7 @@ class WorldAggregator:
             q = torch.softmax(torch.cat([F.grid_sample(self.A[None, :1].expand(len(DX), -1, -1, -1), g,
                                                         align_corners=False), A], 1) / Wc.clamp_min(cfg.eps), 1)[:, 1:]
             m = (Wc[:, 0] > 0.5).float() * ww[None]
-            if float(m[0].sum()) < cfg.min_overlap_w:
+            if float(m[len(DX) // 2].sum()) < cfg.min_overlap_w:      # identity candidate (odd grid)
                 return torch.eye(3, device=self.dev, dtype=torch.float64)
             score = ((q * p[None]).sum(1) * m).sum((1, 2)) / m.sum((1, 2)).clamp_min(1e-6)
             i = int(score.argmax())
@@ -138,7 +146,7 @@ class WorldAggregator:
         Returns (fused prob (C, 500, 300), evidence weight (1, 500, 300), corrected pose (3, 3))."""
         cfg = self.cfg
         T = self.corr @ T_world_rig_odo.double()
-        self._ensure(T[:2, 2])
+        self._ensure(T)
         conf = prob.max(0).values
         w = self.rel * conf ** cfg.conf_pow
         if cfg.register and float(self.W.sum()) > 0:

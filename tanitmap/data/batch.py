@@ -106,7 +106,10 @@ def prepare(batch: dict, device, train: bool, aug: AugConfig = AugConfig(), gen:
             s = float(torch.empty(1).uniform_(*aug.scale_range, generator=gen))
             if s < 0.999:
                 H, W = img.shape[-2:]
-                Hs, Ws = int(round(H * s)), int(round(W * s))
+                # width on the 32-px grid of the backbone (feature maps then tile the image exactly) and the same
+                # scale on both axes (960 x 540 * k/30 is integral for widths on the 32 grid)
+                Ws = r32(W * s)
+                Hs = int(round(H * Ws / W))
                 img = F.interpolate(img, size=(Hs, Ws), mode="bilinear", antialias=True, align_corners=False)
                 rig = scale_rig(rig, Ws / W)
         images, rig = crop_real(img, rig)

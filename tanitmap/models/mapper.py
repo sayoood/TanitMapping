@@ -72,8 +72,9 @@ class Mapper(nn.Module):
     @torch.no_grad()
     def geometry(self, rig: dict, img_hw: tuple[int, int]) -> dict:
         H, W = img_hw
-        h8, w8 = -(-H // 8), -(-W // 8)
-        h4, w4 = -(-H // 4), -(-W // 4)
+        # the ConvNeXt stem (4x4, stride 4) and downsamplers (2x2, stride 2) have no padding: floor sizes
+        h8, w8 = H // 4 // 2, W // 4 // 2
+        h4, w4 = H // 4, W // 4
         return {"g8": self.lift8.geometry(rig, (h8, w8)), "g4": self.lift4.geometry(rig, (h4, w4))}
 
     def lift(self, images, rig, pix_valid=None, geo=None):

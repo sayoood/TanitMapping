@@ -165,8 +165,13 @@ class SequenceDataset(Dataset):
 class GTFrameDataset(Dataset):
     """Ground-truth maps only (Stage 0 map prior): no images, so it is cheap and uses every clip and frame."""
 
-    def __init__(self, split: str = "train", stride: int = 2):
+    def __init__(self, split: str = "train", stride: int = 2, part: str = "all"):
+        """part: 'all' clips of the split, or (for split='train') 'train' / 'val' = the train_val_split halves, so
+        the prior never sees the clips Mode 1/2 hold out for model selection."""
         self.recs = [r for r in corpus.by_split(split) if (GTPACK / f"{r.sha12}.gtk").exists()]
+        if part != "all":
+            tr, va = train_val_split(self.recs)
+            self.recs = tr if part == "train" else va
         self.clips = [_Clip(r) for r in self.recs]
         self.items = [(ci, t) for ci, r in enumerate(self.recs) for t in range(0, r.T, stride)]
         self.stride = stride
