@@ -1,0 +1,22 @@
+% Placeholder results.  The real file, paper/generated/results.tex, is written by
+% scripts/paper/make_results.py from runs/eval on the compute host and is NOT part of the public repository
+% (results are derived from licensed data).
+\newcommand{\ResultsStamp}{results pending}
+\newcommand{\ResLatOneTRT}{--}
+\newcommand{\ResLatMtwoOne}{--}
+\newcommand{\ResMoneMIoU}{--}
+\newcommand{\ResMtwoMIoU}{--}
+\newcommand{\ResMthreeMIoU}{--}
+\newcommand{\ResNClipsTrain}{--}
+\newcommand{\ResNClipsEval}{--}
+\newcommand{\ResPriorSteps}{--}
+\newcommand{\ResMoneSteps}{--}
+\newcommand{\ResMtwoSteps}{--}
+\newcommand{\ResPending}[2]{\begin{table}[t]\centering\caption{#2}\label{#1}\small\emph{Results pending.}\end{table}}
+\newcommand{\ResTabMain}{\ResPending{tab:main}{Main results (Mode 1 / 2 / 3).}}
+\newcommand{\ResTabRange}{\ResPending{tab:range}{IoU by range band.}}
+\newcommand{\ResTabAgnostic}{\ResPending{tab:agnostic}{Camera-agnosticism suite.}}
+\newcommand{\ResTabLatency}{\ResPending{tab:latency}{Latency and memory on Jetson Thor.}}
+\newcommand{\ResTabProps}{\ResPending{tab:props}{Structural properties, measured.}}
+\newcommand{\ResTabOdo}{\ResPending{tab:odo}{Ego-motion correction under odometry noise.}}
+\newcommand{\ResDiscussion}{}

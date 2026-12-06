@@ -1,0 +1,38 @@
+# secrets: never commit
+Keys.txt
+*.key
+*token*
+.secrets/
+*.env
+.env*
+
+# data, runs, media derived from licensed datasets (PhysicalAI-AV is NVIDIA Confidential under its licence)
+/data/
+/runs/
+/cache/
+/logs/
+/media/
+*.npz
+*.npy
+*.jpk
+*.mp4
+*.pt
+*.pth
+*.onnx
+*.engine
+*.plan
+*.safetensors
+paper/build/
+paper/figures/private/
+
+# python
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+venv/
+
+# frontend
+frontend/node_modules/
+frontend/dist/
+paper/generated/

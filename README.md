@@ -1,0 +1,61 @@
+# TanitMapping
+
+Rig-agnostic, real-time, camera-only mapping of road infrastructure: drivable area, lane lines, crosswalks,
+arrows/text, road edges, hatched areas and sidewalks, as a dense bird's-eye-view (BEV) map.
+
+* **Mode 1**: one frame from any number of cameras of any type → map (`tanitmap/models/mapper.py`).
+* **Mode 2**: learned recurrent Bayes filter. The memory is warped by ego motion, the ego motion is corrected by
+  feature correlation, and ConvGRUs update the memory (`tanitmap/models/temporal.py`).
+* **Mode 3**: algorithmic world-frame aggregation of Mode-1 maps, with SE(2) registration and log-linear pooling
+  (`tanitmap/mapping/aggregator.py`).
+* **TanitBench**: one reusable evaluation runner for every solution and checkpoint. It covers quality by class and
+  range, calibration, temporal consistency, imagination, ego-motion consistency, compute and camera agnosticism
+  (`tanitmap/eval/`).
+* **Mapping tool**: web front end for replay, real-map views, comparison, evaluation, labelling, pipelines and an
+  agnostic lab (`frontend/`, served by `tanitmap/server/app.py`).
+* **Paper**: `paper/main.tex` (method, theory, benchmark). Results come from a generated file that is not in this
+  repository.
+
+## Why it is camera-agnostic
+
+Geometry-Grounded Set Lifting (`tanitmap/models/lifter.py`) queries every BEV cell in every camera through that
+camera's own projection function (f-theta, pinhole, equidistant; any central camera). Each sample carries a
+camera-independent geometric descriptor, which includes a Jacobian Footprint Encoding of the local resolution.
+The samples of a cell are fused by masked attention pooling over the set of (camera, elevation hypothesis) pairs.
+The operator is therefore permutation invariant and non-interfering: a camera that does not see a cell cannot
+change it. `tests/test_agnostic_props.py` checks these properties numerically, and the agnosticism suite
+(`tanitmap/eval/suites.py`: 16 virtual rig variants plus real 1/3/7-camera rigs) measures robustness.
+
+## Layout
+
+```
+tanitmap/            library: data, geometry, models, mapping (Mode 3), training, eval, deploy (TensorRT), server
+scripts/data/        dataset packing (frames, labels, surround cameras)
+scripts/train/       train_prior.py (Stage 0), train_m1.py (Stage 1), train_m2.py (Stage 2), profilers
+scripts/eval/        run_eval.py (suites), bench_latency.py (eager / TensorRT, 1/3/7 cameras)
+scripts/viz/         calibration checks, overlay videos, explainer motion graphics
+scripts/paper/       make_results.py: results tables for the paper (generated, git-ignored)
+tests/               structural property tests
+frontend/            React + TypeScript mapping tool
+paper/               LaTeX sources (build with paper/build.sh on the compute host)
+docs/REVIEW.md       review and optimisation rounds: findings and fixes
+```
+
+## Training recipe (single Jetson Thor)
+
+```bash
+python scripts/train/train_prior.py --run prior_v1 --steps 12000 --bs 24          # Stage 0: label-only map prior
+python scripts/train/train_m1.py --run m1_v1 --init-bev runs/prior_v1/ckpt_best.pt  # Stage 1: Mode 1
+python scripts/train/train_m2.py --run m2_v1 --init runs/m1_v1/ckpt_best.pt        # Stage 2: Mode 2
+python scripts/eval/run_eval.py --suite core --ckpt runs/m2_v1/ckpt_best.pt
+python scripts/eval/run_eval.py --suite agnostic --ckpt runs/m1_v1/ckpt_best.pt
+python scripts/eval/bench_latency.py --ckpt runs/m1_v1/ckpt_best.pt
+```
+
+## Data and licence
+
+The models are trained on clips of NVIDIA's PhysicalAI-Autonomous-Vehicles dataset with automatically generated
+(SAM 3-based) BEV labels. That data is licensed for internal development and must not be redistributed.
+This repository therefore contains **code only**: no frames, labels, renders, videos, checkpoints or result
+numbers. Everything derived from the data stays on the compute host (`data/`, `runs/`, `media/`, `cache/` and
+`paper/generated/` are git-ignored).

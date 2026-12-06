@@ -1,0 +1,497 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.1cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,bm}
+\usepackage{booktabs,multirow,array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc,shapes.geometric}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=green!35!black,urlcolor=blue!50!black]{hyperref}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\newtheorem{definition}{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\SE}{\mathrm{SE}}
+\newcommand{\rig}{\mathcal{R}}
+\newcommand{\V}{\mathcal{V}}
+\newcommand{\KL}{\mathrm{KL}}
+\newcommand{\softmax}{\operatorname{softmax}}
+
+% ------------------------------------------------------------------ results (generated, kept out of the public repo)
+\IfFileExists{generated/results.tex}{\input{generated/results.tex}}{\input{results_placeholder.tex}}
+
+\title{\textbf{TanitMap: Rig-Agnostic, Real-Time Camera-Only Mapping of Road Infrastructure\\
+with Geometry-Grounded Set Lifting, Learned Map Priors and Streaming Fusion}}
+\author{TanitMapping project\\\small{\url{https://github.com/sayoood/TanitMapping}}}
+\date{\small Working draft, regenerated with every result update (\ResultsStamp)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present TanitMap, a camera-only system that produces dense, semantic bird's-eye-view (BEV) maps of road
+infrastructure (drivable area, lane lines, crosswalks, road markings, road edges, hatched areas and
+sidewalks) in real time, from one camera or from any number of cameras of any type, without retraining. Its
+core is \emph{Geometry-Grounded Set Lifting} (GSL): every map cell queries every camera through the
+camera's own projection function. Each sample carries a camera-independent geometric descriptor that includes
+the local Jacobian of the ground-to-image map, and the samples of a cell are fused by masked multi-head
+attention pooling over the \emph{set} of (camera, elevation hypothesis) pairs. We prove that this lifting is
+permutation invariant and \emph{non-interfering}: a camera that does not see a cell cannot change that cell. We
+also show that it generalises across rig sizes, because only the per-cell view multiset matters. We train
+with exact rig re-rendering: intrinsics and rotation changes are exact image warps for central cameras, and
+mounting translations are exact on the road plane. We train a BEV map prior on labels alone, so the network can
+fill unobserved map regions (``semantic imagination''). On top of the single-frame mapper (Mode~1) we build
+(i)~Mode~2, a learned recurrent Bayes filter with ego-motion compensation and learned ego-motion
+correction, and (ii)~Mode~3, an algorithmic world-frame aggregator that combines registration with
+logarithmic opinion pooling, which we show is the KL-barycentre of the per-frame posteriors. All supervision
+comes from automatically generated SAM~3-based map labels, so no manual annotation is needed. We
+introduce a reusable benchmark covering accuracy by range, calibration, temporal and ego-motion consistency,
+imagination quality, and compute. It also includes a 16-variant camera-agnosticism suite and real
+1/3/7-camera rigs. On NVIDIA Jetson Thor, Mode~1 runs at \ResLatOneTRT\,ms per frame (single camera,
+TensorRT FP16) and Mode~2 at \ResLatMtwoOne\,ms. Mode~1 reaches \ResMoneMIoU\ mIoU on the held-out set; Mode~2
+reaches \ResMtwoMIoU\ and Mode~3 \ResMthreeMIoU.
+\end{abstract}
+
+% =====================================================================================================
+\section{Introduction}
+Maps of the road surface (where the road is, where its lanes and markings are, where it ends) are a
+prerequisite for automated driving. Offline HD maps are expensive to build and go stale. Online mapping
+from on-board cameras~\citep{li2022hdmapnet,liao2023maptr,yuan2024streammapnet,chen2024maptracker} promises
+fresh maps everywhere. Deployed systems, however, face three problems that current research
+benchmarks do not measure.
+
+\paragraph{Camera configurations differ and change.} A fleet mixes vehicle platforms, sensor generations,
+mounting positions and lens types (pinhole, wide-angle, fisheye). Models that learn camera-specific
+cross-view attention or per-camera embeddings degrade sharply on a new rig: small pitch, yaw or height
+changes alone cause large losses~\citep{klinghoffer2023viewpoint}, and cross-configuration transfer can make
+a detector nearly unusable~\citep{li2025unidrive}. Retraining for every rig is not viable at fleet scale.
+
+\paragraph{Labels are expensive.} Dense, metric semantic BEV labels are traditionally drawn by hand on
+LiDAR-registered imagery. Foundation segmenters such as SAM~3~\citep{carion2026sam3} change this
+economics, provided the model is designed to learn from imperfect automatic labels.
+
+\paragraph{Embedded compute is bandwidth-bound.} On an automotive SoC such as Jetson Thor, memory bandwidth
+rather than FLOPs limits throughput. Many BEV operators (scatter-based splatting, deformable attention,
+large per-camera depth volumes) are memory-bound and hard to compile.
+
+\paragraph{Contributions.}
+\begin{enumerate}
+\item \textbf{Geometry-Grounded Set Lifting (GSL)}, a camera-to-BEV operator that takes the camera model
+($\pi$, $\pi^{-1}$) as \emph{input}. It conditions on a camera-independent geometric descriptor that includes
+a \emph{Jacobian Footprint Encoding} (JFE) of local resolution, and fuses views by masked attention pooling
+over sets. We prove permutation invariance, non-interference, locality and a convex-hull bound
+(Prop.~\ref{prop:set}), and verify them numerically to float precision.
+\item \textbf{Elevation-angle hypotheses}, which represent road grade and camera-pitch errors with a constant
+pixel spacing at every range (Prop.~\ref{prop:anchors}).
+\item \textbf{Exact rig re-rendering} for training (Prop.~\ref{prop:rerender}), with an error bound for
+mounting translations that vanishes on the road surface.
+\item \textbf{A label-efficient multi-stage recipe}: a label-only BEV map prior (masked map
+autoencoding with camera-shaped masks), single-frame training with a self-supervised foundation backbone,
+then temporal training with odometry noise. All labels are automatic.
+\item \textbf{Two temporal mappers on the same single-frame model}: a learned recurrent Bayes filter with
+ego-motion correction (Mode~2), and an algorithmic world-frame aggregator with registration and logarithmic
+opinion pooling (Mode~3, Prop.~\ref{prop:pool}). We compare them on quality, consistency and speed.
+\item \textbf{TanitBench}, a reusable benchmark and tool chain (evaluation registry, interactive mapping
+front end, replay and anomaly labelling), and a Thor deployment path whose rig compilation folds every
+calibration-dependent quantity into constants.
+\end{enumerate}
+
+% =====================================================================================================
+\section{Related Work}
+\paragraph{Camera-to-BEV lifting.} LSS~\citep{philion2020lss} predicts per-pixel depth distributions and
+splats features into BEV by sum pooling. BEVFormer~\citep{li2022bevformer} queries image features with
+deformable spatial cross-attention. CVT~\citep{zhou2022cvt} and PETR~\citep{liu2022petr} encode camera
+geometry as positional embeddings. Simple-BEV~\citep{harley2023simplebev} showed that parameter-free
+bilinear sampling of 3D points into images, followed by a strong BEV network, is competitive. GSL
+belongs to the sampling family. It replaces the per-camera mean or concatenation with set pooling
+conditioned on explicit geometry, and adds elevation-angle hypotheses and resolution-aware descriptors.
+
+\paragraph{Online mapping and temporal fusion.} HDMapNet~\citep{li2022hdmapnet} produced rasterised
+online maps. MapTR~\citep{liao2023maptr} introduced vectorised map prediction.
+StreamMapNet~\citep{yuan2024streammapnet} propagates BEV memory and queries over time.
+MapTracker~\citep{chen2024maptracker} casts mapping as tracking with strided memory fusion and adds
+consistency-aware metrics. InteractionMap~\citep{wu2025interactionmap} uses key-frame hierarchical
+fusion. Our Mode~2 belongs to the BEV-memory family, but we derive it as a learned Bayes filter with an
+explicit, exact prediction step and a learned ego-motion correction with uncertainty. Mode~3 is a
+non-learned counterpart that lets us measure what learning adds.
+
+\paragraph{Map priors.} MapPrior~\citep{zhu2023mapprior} learns a generative prior over BEV layouts.
+Neural Map Prior~\citep{xiong2023nmp} maintains a global neural map, and P-MapNet~\citep{jiang2024pmapnet}
+injects SD/HD map priors. We use a prior learned from labels alone to pre-train the BEV network for
+completing unobserved regions.
+
+\paragraph{Generalisation across camera configurations.} Klinghoffer et~al.~\citep{klinghoffer2023viewpoint}
+quantify the viewpoint sensitivity of BEV segmentation and use novel-view synthesis to retarget training data
+to a target rig. UniDrive~\citep{li2025unidrive} projects inputs into a unified set of virtual cameras with
+a ground-aware depth assumption. BEVSegFormer~\citep{peng2023bevsegformer} avoids calibration altogether.
+Metric3D~\citep{yin2023metric3d} and UniDepth~\citep{piccinelli2024unidepth} show for monocular depth that
+making the camera explicit (canonical camera space, camera-conditioned prediction) is the key to zero-shot
+transfer. Our approach combines both lines. The camera is an explicit \emph{input} through its projection
+function and Jacobian, and training randomises rigs with exact re-rendering. Unlike UniDrive, no fixed
+virtual rig sits between the cameras and the model.
+
+\paragraph{Sets and foundations.} Permutation-invariant set functions~\citep{zaheer2017deepsets} and
+attention-based set pooling~\citep{lee2019settransformer} give the formal tools for our fusion. Self-supervised
+dense features (DINOv3~\citep{simeoni2025dinov3}, distilled into ConvNeXt~\citep{liu2022convnext} variants) and
+promptable concept segmentation (SAM~3~\citep{carion2026sam3}) make the design label-efficient. Our map prior
+follows the masked-autoencoding principle~\citep{he2022mae}.
+
+% =====================================================================================================
+\section{Problem Formulation}
+\label{sec:problem}
+\paragraph{Map.} The map is a raster over a ground-aligned window of the rig frame ($x$ forward, $y$ left,
+$z$ up, origin at the rear axle): $x\in[0,100]$\,m, $y\in[-30,30]$\,m, cell size 0.1\,m for evaluation and
+0.2\,m for prediction. Each cell $g$ carries a label $m_g\in\{0,\dots,7\}$: road-surface background,
+drivable, lane line, crosswalk, arrow/text marking, non-drivable edge, hatched area, sidewalk/verge. Classes
+1--7 are the map classes we score.
+
+\paragraph{Generalised central cameras.} Camera $i$ is a tuple $C_i=(\pi_i,\pi_i^{-1},T_i,\Omega_i)$ with a
+projection $\pi_i:\R^3\to\R^2$ from camera coordinates to pixels, its inverse ray map
+$\pi_i^{-1}:\Omega_i\to S^2$, the extrinsic $T_i\in\SE(3)$ (rig $\leftarrow$ camera) and the image
+domain $\Omega_i$. This covers pinhole, equidistant and polynomial f-theta fisheye
+models~\citep{kannala2006generic} and any central camera~\citep{grossberg2001general}. In our implementation
+every model is one radial polynomial pair (forward $\theta\mapsto r$, backward $r\mapsto\theta$) plus
+principal point and size. A pinhole is $r=f\tan\theta$, approximated to sub-pixel accuracy within its field of
+view, and an equidistant lens is $r=f\theta$.
+
+\begin{definition}[Rig-agnostic mapper]
+A rig is a finite set $\rig=\{C_1,\dots,C_N\}$ with images $\{I_1,\dots,I_N\}$. A mapper
+$f_\theta(\{(I_i,C_i)\}_{i=1}^{N})\mapsto p(m)$ is \emph{rig-agnostic} if (i) $\theta$ does not depend on
+$\rig$; (ii) $f$ is defined for every $N\ge1$ and every camera model of the class above; (iii) $f$ is
+invariant to the order of the cameras.
+\end{definition}
+Rig-agnosticism is a structural property. Robustness, meaning that accuracy is retained on unseen rigs, has to
+be shown empirically (Sec.~\ref{sec:exp}).
+
+% =====================================================================================================
+\section{Method}
+\label{sec:method}
+
+\begin{figure}[t]
+\centering
+\input{figures/architecture.tex}
+\caption{\textbf{TanitMap.} A shared image encoder (DINOv3 ConvNeXt-T, FPN at strides 8 and 4) processes
+every camera. GSL queries each BEV cell in every camera at $K$ elevation hypotheses through the camera's own
+projection $\pi_i$. Each sample carries a camera-independent geometric descriptor $\gamma$, and masked attention
+pooling over the (camera, hypothesis) set fuses the samples. A BEV U-Net, pre-trained as a map prior,
+decodes the map at 0.4\,m with a 0.2\,m refinement head. Mode~2 adds a recurrent BEV memory that is warped by
+ego motion, corrected by feature correlation and updated by ConvGRUs. Mode~3 fuses Mode-1 outputs in a
+world-frame canvas.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Image encoder}
+Each image is encoded independently by a ConvNeXt-T~\citep{liu2022convnext} distilled from DINOv3~\citep{simeoni2025dinov3}.
+The first two stages are frozen and the rest is fine-tuned at a reduced learning rate. An FPN~\citep{lin2017fpn}
+produces stride-8 ($C=128$) and stride-4 ($C=32$) maps. Weights are shared across cameras, so the encoder
+sees a batch of $N$ images and has no per-camera parameters. Each camera's image is cut to its geometric
+ground band: the rows that can contain road within 100\,m, computed from the calibration. Compute is
+therefore spent on the road.
+
+\subsection{Geometry-Grounded Set Lifting}
+For a BEV cell $g$ with centre $(x_g,y_g)$, horizontal range $\rho_g=\|(x_g,y_g)\|$ and hypothesis
+$k\in\{1..K\}$ we form the 3D point
+\begin{equation}
+X_{gk}=\bigl(x_g,\;y_g,\;z_0+\rho_g\tan\alpha_k\bigr),
+\label{eq:anchor}
+\end{equation}
+with fixed elevation angles $\alpha_k$ ($\{-2,-1,0,1,2\}^\circ$ at 0.8\,m, $\{-1,0,1\}^\circ$ at 0.4\,m). In
+every camera $i$ it projects to $u_{igk}=\pi_i(T_i^{-1}X_{gk})$, with validity $v_{igk}$ (in front of the camera,
+inside $\Omega_i$ and within the lens' maximum field angle; for re-rendered views also inside the source
+image). A $1{\times}1$ convolution
+maps the image features to values and $H$ attention logits. Because it is linear, it commutes with bilinear
+sampling. We then sample
+\begin{equation}
+[\,s_{igk};\,\ell^{\mathrm{img}}_{igk}\,]=\mathrm{bilinear}\bigl(W F_i,\;u_{igk}\bigr)\in\R^{C+H}.
+\end{equation}
+
+\paragraph{Geometric descriptor and Jacobian Footprint Encoding.} Each sample carries a descriptor that
+depends only on the 3D relation between cell and camera, never on the camera's identity:
+\begin{equation}
+\gamma_{igk}=\Bigl[\log d,\;\sin\beta,\;\cos\theta,\;\log_2\bigl\|\tfrac{\partial u}{\partial x}\bigr\|,
+\;\log_2\bigl\|\tfrac{\partial u}{\partial y}\bigr\|,\;\alpha_k,\;\cos\phi,\;\sin\phi\Bigr],
+\end{equation}
+with distance $d$ from the camera centre, grazing angle $\beta$ of the viewing ray with the ground, angle
+$\theta$ off the optical axis, rig-frame azimuth $\phi$ of the viewing ray, and the \emph{Jacobian Footprint
+Encoding}: the norms of the columns of the Jacobian of the ground-to-feature-map projection, in feature pixels
+per metre along $x$ and $y$. A small MLP turns $\gamma$ into an additive value embedding $e_{igk}$ and
+geometric attention logits $\ell^{\mathrm{geo}}_{igk}$:
+$z_{igk}=s_{igk}+e_{igk}$, $\ell_{igk}=\ell^{\mathrm{img}}_{igk}+\ell^{\mathrm{geo}}_{igk}$.
+
+\paragraph{Set pooling.} Let $\V_g=\{(i,k): v_{igk}=1\}$. For each head $h$ (with channel slice $z^h$),
+\begin{equation}
+b_g^h=\begin{cases}\sum_{(i,k)\in\V_g}\softmax_{(i,k)\in\V_g}\bigl(\ell^h_{igk}\bigr)\,z^h_{igk} & \V_g\neq\emptyset\\
+\nu^h & \V_g=\emptyset\end{cases}
+\label{eq:pool}
+\end{equation}
+where $\nu$ is a learned null token. We append three coverage descriptors: the number of views
+$\log_2(1+|\V_g|/K)$, the best footprint density $\log_2\max_{\V_g}\|J\|$, and the maximal attention logit,
+which acts as a confidence. Section~\ref{sec:theory} analyses this operator.
+
+\paragraph{Multi-resolution lifting.} Stride-8 features are lifted to a 0.8\,m grid ($128\times80$) and
+stride-4 features to a 0.4\,m grid ($256\times160$), so that one feature pixel and one BEV cell have comparable
+footprints at the ranges where each matters.
+
+\subsection{BEV network and outputs}
+A BEV U-Net~\citep{ronneberger2015unet} with levels at 0.4/0.8/1.6/3.2\,m (dense $3{\times}3$ residual
+blocks, chosen over depthwise convolutions because Thor is bandwidth-bound) merges the two lifted maps. Four
+transformer blocks at 3.2\,m provide global context, which imagination needs (Sec.~\ref{sec:prior}). The
+network predicts 8-class logits and a coverage logit at 0.4\,m, then refines them to 0.2\,m with a pixel-shuffle
+head.
+\paragraph{Loss.} We use class-weighted soft cross-entropy on labelled cells, with soft targets from the 0.1\,m
+label fractions in each 0.2\,m cell, plus a soft Dice term~\citep{milletari2016vnet} over the classes present
+and a binary cross-entropy on the coverage logit (labelled vs.\ unlabelled).
+
+\subsection{Rig-randomised training}
+\label{sec:rigrand}
+Our labelled corpus contains one camera (front wide-angle f-theta) on two mounting variants. To expose the
+model to the space of rigs we re-render every training image into 1--3 \emph{virtual cameras} with
+randomised model (pinhole, equidistant, rescaled f-theta), field of view, resolution, yaw, pitch, roll and
+mounting offset (Prop.~\ref{prop:rerender} gives the exactness of the warp). We also apply a left/right mirror
+(images flipped, extrinsics conjugated by $\mathrm{diag}(1,-1,1)$, label columns flipped) and per-camera
+photometric jitter. We keep 30\% of the samples on the real rig.
+
+\subsection{Mode 2: learned recurrent Bayes filter}
+\label{sec:mode2}
+Mode~2 keeps BEV memories $S^{0.4}_t$, $S^{0.8}_t$. At each frame:
+\begin{enumerate}
+\item \emph{Predict}: warp the memory into the current rig frame with the odometry increment,
+$\hat S_{t|t-1}=\mathcal{W}(T_{t,t-1})\,S_{t-1}$.
+\item \emph{Correct ego motion}: a correlation volume between $\hat S_{t|t-1}$ and the current evidence at
+1.6\,m ($\pm3$ cells) regresses a bounded $\mathfrak{se}(2)$ correction $\delta$ and its log standard
+deviation. The memory is re-warped with $T_{t,t-1}\exp(\delta)$.
+\item \emph{Update}: ConvGRUs~\citep{ballas2016convgru} initialised to ``keep memory, add evidence'' fuse
+$\hat S$ with the lifted evidence. The BEV network decodes the updated memory.
+\end{enumerate}
+Training unrolls 6 frames with odometry corruption (Gaussian per-step noise proportional to motion plus 10\%
+outlier jumps) and supervises the correction with a Gaussian negative log-likelihood against the true relative
+pose.
+
+\subsection{Mode 3: algorithmic aggregation}
+\label{sec:mode3}
+Mode~3 uses only Mode-1 outputs and odometry. It keeps a rolling world canvas (0.2\,m, $1024^2$ cells,
+re-centred by whole-cell shifts so that no resampling error accumulates) of accumulated weighted
+log-probabilities $A_c$ and weights $W_c$. Per frame it (1)~registers the current Mode-1 map to the canvas by
+a coarse-to-fine brute-force $\SE(2)$ search ($\pm0.8$\,m, $\pm0.8^\circ$), maximising the expected class
+agreement, and keeps the result as a running drift correction; (2)~fuses
+$A_c\mathrel{+}=w\log p_c$, $W_c\mathrel{+}=w$ with $w=e^{-x/35\,\mathrm{m}}\cdot(\max_k p_k)^2$; and (3)~reads
+out $p=\softmax(A/W)$ in the ego window.
+
+\subsection{Map prior and semantic imagination}
+\label{sec:prior}
+Before any image is seen (Stage~0) we train the BEV network as a masked map autoencoder on labels alone: the
+input is the one-hot map with camera-shaped masks (field-of-view wedges, range-dependent sparsity, occlusion
+shadows, MAE-style blocks~\citep{he2022mae}) and the target is the full map. The network thereby learns road
+geometry (lane continuation, intersection topology, crosswalk and arrow placement) as a prior $p(m)$, and
+completing the hidden cells is exactly the imagination task Mode~1 faces beyond its field of view. Stage~1
+initialises Mode~1's BEV network from the prior.
+
+\subsection{Deployment on Thor}
+For a fixed vehicle the calibration is constant, so \emph{rig compilation} (a few tens of milliseconds) folds
+every calibration-only quantity into constants: sampling grids, validity masks, footprint densities and even
+the descriptor MLP outputs. The runtime graph is then image encoder $\to$ grid sampling $\to$ set pooling
+$\to$ BEV network. It is exported to ONNX and compiled to a TensorRT~\citep{nvidia_tensorrt} FP16 engine
+per rig. A new rig needs a new rig compilation and engine build, never retraining.
+
+% =====================================================================================================
+\section{Theory}
+\label{sec:theory}
+
+\begin{proposition}[Set properties of GSL]
+\label{prop:set}
+Let $b_g(\rig)$ be the lifted feature of cell $g$, including its coverage descriptors, for rig $\rig$. Then:
+\begin{enumerate}
+\item[(a)] \emph{Permutation invariance:} $b_g$ is invariant to the order of the cameras.
+\item[(b)] \emph{Non-interference:} if camera $j$ has no valid sample at $g$, then
+$b_g(\rig\cup\{C_j\})=b_g(\rig)$.
+\item[(c)] \emph{Locality:} adding $C_j$ changes the lifted map only on the footprint
+$\{g:\exists k,\,v_{jgk}=1\}$.
+\item[(d)] \emph{Convex-hull bound:} if $\V_g\neq\emptyset$, every head's value $b_g^h$ lies in the
+convex hull of $\{z^h_{igk}\}_{(i,k)\in\V_g}$, independently of $N$.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+(a)~Eq.~\eqref{eq:pool} is a sum over a set with weights that depend only on the elements of that set. (b)~The
+sum, the softmax normaliser and the three coverage descriptors range only over $\V_g$, which does not change
+when an invalid camera is added. All per-sample quantities ($s,\ell,\gamma$) of the other cameras are
+unaffected, because the image encoder processes cameras independently and has no batch-dependent
+normalisation at inference. (c)~follows from (b) cell by cell. (d)~Softmax weights are non-negative and sum
+to one.
+\end{proof}
+
+\begin{remark}[Why $N$ never appears]
+Prop.~\ref{prop:set}(b) is not shared by designs that normalise by the number of cameras, use per-camera
+embeddings or learned camera slots, or sum-pool splatted features: there an added or removed camera shifts
+the input statistics of the BEV network everywhere. In GSL the BEV network's input at $g$ is a function of the
+\emph{per-cell multiset}
+$\mathcal{S}_g=\{(F_i(u_{igk}),\gamma_{igk})\}_{(i,k)\in\V_g}$ only.
+\end{remark}
+
+\begin{corollary}[Rig-size generalisation]
+A deployment rig is in-distribution for GSL whenever, for each cell, (i)~each element of $\mathcal{S}_g$ lies
+in the training support of (feature, descriptor) pairs and (ii)~the view count $|\V_g|/K$ lies in the training
+range of view counts. The total number of cameras is irrelevant.
+\end{corollary}
+For a surround rig most ground cells are seen by one to three cameras, so training with 1--3 virtual cameras
+covers the per-cell view counts of a 7-camera rig. Table~\ref{tab:props} gives the measured view-count
+distribution of the 1/3/7-camera rigs.
+
+\begin{proposition}[Exact rig re-rendering]
+\label{prop:rerender}
+Let $C$ and $C'$ be central cameras with centres $o,o'$. (i)~If $o=o'$, then for every scene
+$I'(u')=I\bigl(\pi\bigl(R^{-1}R'\,\pi'^{-1}(u')\bigr)\bigr)$ for all $u'$ whose ray is inside $C$'s field of
+view. Changes of intrinsics, camera model, resolution and rotation are therefore exact image warps. (ii)~If
+$o'=o+t$, warping through the ground plane is exact for points on that plane. A point at height $h$ above the
+plane, at horizontal range $\rho$ from a camera at height $H>h$, is displaced by an angle
+\begin{equation}
+\varepsilon\;\approx\;\frac{h\,\|t_\perp\|}{(H-h)\,\rho},
+\end{equation}
+where $t_\perp$ is the component of $t$ orthogonal to the viewing ray.
+\end{proposition}
+\begin{proof}
+(i)~Both cameras sample the same pencil of rays through $o$, so radiance along a ray does not depend on which
+camera records it~\citep{hartley2004multiple}. (ii)~The ray of $C$ through a point $P$ at height $h$ meets the
+ground at $P_g$ with $\|P_g-P\|\approx\rho h/(H-h)$ for $\rho\gg H$, along that same ray. Viewed from $o'$, the
+segment $PP_g$ subtends approximately $\|P_g-P\|\,\|t_\perp\|/\rho^2$.
+\end{proof}
+Lane lines, markings and crosswalks are on the road plane ($h=0$) and are synthesised exactly. A 15\,cm curb
+seen from 1.5\,m with a 0.4\,m mounting shift is displaced by $0.25^\circ$ at 10\,m and less beyond. Off-plane
+objects (vehicles, poles) are distorted, which acts as benign augmentation of occluders.
+
+\begin{proposition}[Footprint-conditioned fusion is inverse-variance fusion]
+\label{prop:jfe}
+Linearise the ground-to-image map of camera $i$ around cell $g$ as $u\approx u_{ig}+A_{ig}(p-p_g)$ with
+$A_{ig}\in\R^{2\times2}$. Two cameras with equal $A_{ig}$, up to an image-plane rotation, observe the same
+locally affine image of the road texture, up to photometric response and occlusion. If the per-view estimates of
+a cell quantity are $x_{i}\sim\mathcal{N}(\mu,\sigma^2(\gamma_i))$ and independent, the minimum-variance
+unbiased fusion is $\sum_i w_i x_i$ with $w=\softmax(-\log\sigma^2(\gamma))$, which is a set pooling of
+form~\eqref{eq:pool} with geometric logits $\ell^{\mathrm{geo}}=-\log\sigma^2(\gamma)$.
+\end{proposition}
+\begin{proof}
+The first part is the definition of the linearisation: the local image is $\tau\circ A_{ig}^{-1}$. The second is
+the standard inverse-variance result
+$w_i\propto\sigma_i^{-2}=\exp(-\log\sigma_i^2)$, normalised.
+\end{proof}
+The JFE gives the network $\log\|Ae_x\|$, $\log\|Ae_y\|$, and the grazing and azimuth angles that fix $A$'s
+anisotropy. A focal-length change, a resolution change or a different mounting height all enter
+\emph{only} through these quantities. The image term $\ell^{\mathrm{img}}$ adds content-dependent reliability
+(occlusion, glare, motion blur), which geometry cannot know.
+
+\begin{proposition}[Elevation-angle hypotheses]
+\label{prop:anchors}
+Along each azimuth from the rig origin, hypothesis $k$ of Eq.~\eqref{eq:anchor} is a straight road profile of
+constant grade $\tan\alpha_k$. For a camera at distance $\ll\rho$ from the origin, consecutive hypotheses
+project $\approx f_\theta\,\Delta\alpha$ pixels apart at every range, with $f_\theta$ the local angular focal
+length. Fixed metric heights $\Delta z$ project $\approx f_\theta\Delta z/\rho$ apart.
+\end{proposition}
+\begin{proof}
+The elevation angle of $X_{gk}$ seen from the origin is $\arctan((z_0+\rho\tan\alpha_k)/\rho)\to\alpha_k$
+for $\rho\gg z_0$, so the angular gap between hypotheses is $\Delta\alpha$ independent of $\rho$. For a fixed
+$\Delta z$ the angular gap is $\approx\Delta z/\rho$.
+\end{proof}
+A longitudinal road grade $\beta$ and a camera pitch error $\delta$ both shift the image of a ground point by a
+near-constant angle. Hypotheses at fixed elevation angles cover both uniformly from 5\,m to 100\,m, and the
+softmax in Eq.~\eqref{eq:pool} selects the consistent hypothesis per cell. Metric height hypotheses spend
+almost all of their spread at short range.
+
+\begin{proposition}[Log-linear pooling is the KL barycentre]
+\label{prop:pool}
+For distributions $p_1,\dots,p_n$ over the classes of a cell and weights $w_i\ge0$ with
+$\sum_i w_i>0$,
+\begin{equation}
+\arg\min_q\sum_i w_i\,\KL(q\,\|\,p_i)\;=\;\frac{1}{Z}\prod_i p_i^{\,w_i/\sum_j w_j}.
+\end{equation}
+\end{proposition}
+\begin{proof}
+$\sum_i w_i\KL(q\|p_i)=W\sum_c q_c\bigl(\log q_c-\sum_i\tfrac{w_i}{W}\log p_{i,c}\bigr)$ with $W=\sum_iw_i$.
+Up to a constant this is $W\,\KL(q\,\|\,\bar p)$ with $\bar p\propto\prod_ip_i^{w_i/W}$, which is minimised by
+$q=\bar p$~\citep{genest1986combining,heskes1998pools}.
+\end{proof}
+Mode~3's read-out $\softmax(A/W)$ is exactly this barycentre. It differs from the independent-evidence Bayes
+update $q\propto\prod_ip_i/p(m)^{n-1}$ (a product of experts~\citep{hinton2002poe}). Consecutive frames share
+errors, so the Bayes product becomes over-confident within a second; the barycentre stays calibrated and
+inherits external Bayesianity from log-linear pools~\citep{genest1986combining}. The weights $w$ encode the fact
+that a monocular mapper is most accurate close to the camera and where it is confident.
+
+\paragraph{Mode 2 as a filter.} For a static world map the exact Bayes-filter prediction
+step~\citep{thrun2005probabilistic} in the ego frame is a pure warp by the ego motion. Mode~2 implements this
+step analytically (Sec.~\ref{sec:mode2}), so the network only has to learn the measurement update (ConvGRU)
+and the pose likelihood (correlation + regression with uncertainty). Unlike Mode~3, the update is learned
+and can model correlations between frames, occlusion and the differing reliability of new evidence. Mode~3
+has no parameters and generalises trivially.
+
+\paragraph{Label efficiency.} (i)~Supervision is automatic: SAM~3~\citep{carion2026sam3} concept masks are
+lifted and aggregated over each clip into metric BEV labels. (ii)~The labels are \emph{non-causal}: built from the whole
+clip, they label cells the camera sees only later, at closer range, and so supervise imagination at no extra
+cost. (iii)~The map prior uses labels only. (iv)~The image encoder is self-supervised, so its representations
+need not be learned from our labels. (v)~Rig randomisation turns one camera into a distribution of cameras.
+
+% =====================================================================================================
+\section{TanitBench: a reusable benchmark}
+\label{sec:bench}
+Every solution (checkpoint, mode, configuration) is evaluated by the same runner, and the results are recorded in an evaluation
+registry.
+\begin{itemize}
+\item \textbf{Quality}: per-class IoU, precision, recall and F1 and the mIoU over the 7 map classes at 0.1\,m, on
+labelled cells; also per range band (0--20, 20--40, 40--60, 60--100\,m).
+\item \textbf{Confidence}: expected calibration error~\citep{guo2017calibration} (15 bins), NLL, Brier
+score~\citep{brier1950} and reliability diagrams.
+\item \textbf{Temporal consistency}: TC is the fraction of cells whose label agrees with the previous frame's
+label after warping with the true relative pose; TC-mIoU is the mIoU between the two. The same statistic on
+the labels themselves is the ceiling.
+\item \textbf{Imagination}: mIoU on labelled cells that no camera covers at time $t$.
+\item \textbf{Ego-motion consistency}: per-frame relative pose error and accumulated trajectory error of the
+raw (noise-corrupted) and the corrected odometry, at odometry-noise levels 0, 1 and 3.
+\item \textbf{Compute}: p50/p95 latency, peak memory and engine size for 1/3/7 cameras, eager BF16 and
+TensorRT FP16, on Thor (MAXN).
+\item \textbf{Agnosticism}: 16 rig variants of the evaluation set: image resolution $\times\{0.5,0.75,1.33\}$;
+pinhole $100^\circ/70^\circ$; equidistant $120^\circ$; tele-only $35^\circ$; yaw $\pm10^\circ$; pitch $\pm4^\circ$;
+roll $3^\circ$; height $+0.4$\,m; longitudinal shift $-1$\,m; the front view split into 2 or 3 narrower cameras. Plus
+real 1/3/7-camera rigs from the dataset's surround cameras, with the frames time-aligned to the label within
+20\,ms. Robustness is reported as the mIoU retained relative to the nominal rig.
+\end{itemize}
+
+% =====================================================================================================
+\section{Experiments}
+\label{sec:exp}
+\paragraph{Data.} We use clips of the PhysicalAI-Autonomous-Vehicles dataset~\citep{nvidia2025paiav}
+(20\,s, 10\,Hz labels) with SAM~3-derived BEV labels: \ResNClipsTrain\ training and \ResNClipsEval\ held-out
+evaluation clips. Training uses the front wide-angle camera only. Two front mounting variants occur in the corpus, which
+gives a natural cross-rig test. The other six surround cameras are used only for evaluation.
+
+\paragraph{Training.} Stage~0 (map prior): \ResPriorSteps\ steps. Stage~1 (Mode~1): \ResMoneSteps\ steps,
+batch 8, AdamW, cosine schedule, EMA of the weights~\citep{polyak1992averaging}. Stage~2 (Mode~2):
+\ResMtwoSteps\ steps on 6-frame sequences. Everything runs on one Jetson Thor.
+
+\ResTabMain
+\ResTabRange
+\ResTabAgnostic
+\ResTabLatency
+\ResTabProps
+\ResTabOdo
+
+\ResDiscussion
+
+% =====================================================================================================
+\section{Limitations and Outlook}
+The labels are derived automatically and inherit SAM~3's failure modes; a LiDAR-derived reference on a subset
+of clips is used to quantify label noise. GSL assumes calibrated central cameras; rolling shutter and
+non-central optics would need per-row poses or ray-based models. Elevation hypotheses cover moderate grades
+($\pm2^\circ$ at the coarse level), so steep ramps require more hypotheses. The next steps are a
+pseudo-label flywheel (Mode~2/3 outputs as targets for Mode~1), multi-camera training once surround data is
+packed, and a vectorised output head on top of the raster map.
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\end{document}

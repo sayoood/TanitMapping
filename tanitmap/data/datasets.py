@@ -1,0 +1,181 @@
+"""Datasets: single frames (Mode 1) and frame sequences (Mode 2).  CPU side only decodes; all geometry,
+rig randomisation and target building runs batched on the GPU (tanitmap.data.batch)."""
+from __future__ import annotations
+
+import random
+import zlib
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from .. import paths
+from . import calib, corpus
+from .jpk import JpkReader
+
+GTPACK = paths.DATA / "gtpack"
+
+
+class _Clip:
+    def __init__(self, rec: corpus.ClipRecord, camera: str = corpus.FRONT):
+        self.rec = rec
+        self.camera = camera
+        self._img = None
+        self._gt = None
+
+    @property
+    def img(self) -> JpkReader:
+        if self._img is None:
+            self._img = JpkReader(self.rec.frames_path(self.camera))
+        return self._img
+
+    @property
+    def gt(self) -> JpkReader:
+        if self._gt is None:
+            self._gt = JpkReader(GTPACK / f"{self.rec.sha12}.gtk")
+        return self._gt
+
+    def codes(self, t: int) -> np.ndarray:
+        h, w = self.gt.header["shape"]
+        return np.frombuffer(zlib.decompress(self.gt.raw(t)), np.uint8).reshape(h, w)
+
+    def pose(self, t: int) -> np.ndarray:
+        return np.array(self.gt.header["T_world_rig"][t], np.float64)
+
+    def sample(self, t: int) -> dict:
+        img = self.img.decode(t)
+        cam = calib.cam_arrays(self.rec.clip_id, self.camera, self.img.header["scale"])
+        return {"img": torch.from_numpy(img).permute(2, 0, 1).contiguous(),
+                "codes": torch.from_numpy(self.codes(t).copy()),
+                "pose": torch.from_numpy(self.pose(t)),
+                "t_us": torch.tensor(int(self.gt.header["t_img_us"][t])),
+                **{f"cam_{k}": torch.as_tensor(v) for k, v in cam.items()}}
+
+
+def available(split: str, camera: str = corpus.FRONT) -> list[corpus.ClipRecord]:
+    return [r for r in corpus.by_split(split)
+            if r.frames_path(camera).exists() and (GTPACK / f"{r.sha12}.gtk").exists()]
+
+
+class FrameDataset(Dataset):
+    """Random frames.  train: each index draws a random frame of its clip slot (stride = expected spacing)."""
+
+    def __init__(self, split: str = "train", stride: int = 2, recs=None, random_t: bool = True,
+                 frames: list[int] | None = None):
+        self.recs = recs if recs is not None else available(split)
+        self.clips = [_Clip(r) for r in self.recs]
+        self.stride, self.random_t = stride, random_t
+        self.items = []
+        for ci, r in enumerate(self.recs):
+            ts = frames if frames is not None else list(range(0, r.T, stride))
+            self.items += [(ci, t) for t in ts if t < r.T]
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, i):
+        ci, t = self.items[i]
+        c = self.clips[ci]
+        if self.random_t:
+            t = min(c.rec.T - 1, t + random.randrange(self.stride))
+        s = c.sample(t)
+        s["clip"] = ci
+        s["t"] = t
+        return s
+
+
+def train_val_split(recs: list[corpus.ClipRecord], val_mod: int = 50):
+    """Deterministic hold-out of ~2 % of the TRAIN clips (by sha12) for model selection: the eval split is reserved
+    for reporting and never used to pick checkpoints.  Stable while frames are still arriving."""
+    val = [r for r in recs if int(r.sha12[:6], 16) % val_mod == 0]
+    tr = [r for r in recs if int(r.sha12[:6], 16) % val_mod != 0]
+    return tr, val
+
+
+def available_multicam(split: str, cameras: list[str]) -> list[corpus.ClipRecord]:
+    return [r for r in available(split) if all(r.frames_path(c).exists() for c in cameras)]
+
+
+class MultiCamFrameDataset(Dataset):
+    """Real multi-camera frames of one clip (evaluation only).
+
+    Every camera pack holds one frame per GT row, the frame closest in time (header 'dt_to_gt_us'; the front
+    camera defines the GT time, dt = 0).  Frames where any camera in `dt_cameras` is more than `max_dt_ms` off
+    are dropped, so 1/3/7-camera variants are scored on the same frames.
+    Sample: img (N, 3, H, W) uint8, cam_* stacked (N, ...), codes, pose, t_us, max_dt_us."""
+
+    def __init__(self, rec: corpus.ClipRecord, cameras: list[str], frames: list[int] | None = None,
+                 dt_cameras: list[str] | None = None, max_dt_ms: float = 20.0):
+        self.rec, self.cameras = rec, list(cameras)
+        self.clips = {c: _Clip(rec, c) for c in set(self.cameras) | set(dt_cameras or [])}
+        dts = []
+        for c in (dt_cameras or self.cameras):
+            h = self.clips[c].img.header
+            dts.append(np.abs(np.asarray(h.get("dt_to_gt_us", [0] * rec.T), np.float64)))
+        self.max_dt = np.max(np.stack(dts), 0) if dts else np.zeros(rec.T)
+        ts = frames if frames is not None else list(range(rec.T))
+        self.frames = [t for t in ts if t < len(self.max_dt) and self.max_dt[t] <= max_dt_ms * 1e3]
+        self.gt = self.clips[self.cameras[0]]
+
+    def __len__(self):
+        return len(self.frames)
+
+    def __getitem__(self, i):
+        t = self.frames[i]
+        imgs, cams = [], []
+        for c in self.cameras:
+            cl = self.clips[c]
+            imgs.append(torch.from_numpy(cl.img.decode(t)).permute(2, 0, 1).contiguous())
+            cams.append(calib.cam_arrays(self.rec.clip_id, c, cl.img.header["scale"]))
+        out = {"img": torch.stack(imgs), "codes": torch.from_numpy(self.gt.codes(t).copy()),
+               "pose": torch.from_numpy(self.gt.pose(t)), "t_us": torch.tensor(int(self.gt.gt.header["t_img_us"][t])),
+               "max_dt_us": torch.tensor(float(self.max_dt[t])), "t": t, "clip": 0}
+        for k in cams[0]:
+            out[f"cam_{k}"] = torch.stack([torch.as_tensor(cm[k]) for cm in cams])
+        return out
+
+
+class SequenceDataset(Dataset):
+    """Windows of L frames with a frame step drawn from `steps` (10 Hz grid: step 1 = 0.1 s)."""
+
+    def __init__(self, split: str = "train", length: int = 6, steps=(1, 2, 3), recs=None, windows_per_clip: int = 20,
+                 deterministic: bool = False):
+        self.recs = recs if recs is not None else available(split)
+        self.clips = [_Clip(r) for r in self.recs]
+        self.L, self.steps, self.wpc, self.det = length, steps, windows_per_clip, deterministic
+
+    def __len__(self):
+        return len(self.clips) * self.wpc
+
+    def __getitem__(self, i):
+        ci, w = divmod(i, self.wpc)
+        c = self.clips[ci]
+        rng = random.Random(i) if self.det else random
+        step = rng.choice(self.steps)
+        span = (self.L - 1) * step
+        t0 = rng.randrange(0, max(1, c.rec.T - span))
+        frames = [c.sample(min(c.rec.T - 1, t0 + k * step)) for k in range(self.L)]
+        out = {k: torch.stack([f[k] for f in frames]) for k in frames[0]}
+        out["clip"] = ci
+        out["t0"] = t0
+        out["step"] = step
+        return out
+
+
+class GTFrameDataset(Dataset):
+    """Ground-truth maps only (Stage 0 map prior): no images, so it is cheap and uses every clip and frame."""
+
+    def __init__(self, split: str = "train", stride: int = 2):
+        self.recs = [r for r in corpus.by_split(split) if (GTPACK / f"{r.sha12}.gtk").exists()]
+        self.clips = [_Clip(r) for r in self.recs]
+        self.items = [(ci, t) for ci, r in enumerate(self.recs) for t in range(0, r.T, stride)]
+        self.stride = stride
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, i):
+        ci, t = self.items[i]
+        c = self.clips[ci]
+        t = min(c.rec.T - 1, t + random.randrange(self.stride))
+        return {"codes": torch.from_numpy(c.codes(t).copy())}

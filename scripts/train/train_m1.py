@@ -1,0 +1,202 @@
+#!/usr/bin/env python
+"""Stage 1/2: train the Mode-1 per-frame mapper with rig randomisation.
+
+  python scripts/train/train_m1.py --run m1_base --steps 40000 --bs 8
+  (--init-bev runs/prior/ckpt_best.pt loads the Stage-0 map prior into the BEV network)
+  (--freeze-backbone-steps N keeps the foundation backbone frozen for the first N steps)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tanitmap import paths  # noqa: E402
+from tanitmap.data.batch import AugConfig, prepare  # noqa: E402
+from tanitmap.data.datasets import FrameDataset, available, train_val_split  # noqa: E402
+from tanitmap.eval.metrics import SegAccumulator, upsample_to_fine  # noqa: E402
+from tanitmap.models.mapper import Mapper, MapperConfig, crop_gt  # noqa: E402
+from tanitmap.train.common import EMA, RunDir, cosine_lr  # noqa: E402
+from tanitmap.train.losses import DEFAULT_CLASS_W, map_loss  # noqa: E402
+
+
+def class_weights() -> list[float]:
+    p = paths.DATA / "class_freq.json"
+    if p.exists():
+        return json.loads(p.read_text())["weights"]
+    import numpy as np
+    from tanitmap.data.datasets import GTPACK
+    from tanitmap.data.jpk import JpkReader
+
+    tot = np.zeros(9)
+    for r in available("train")[::10]:
+        h = np.array(JpkReader(GTPACK / f"{r.sha12}.gtk").header["class_hist"], np.float64)
+        tot += h.sum(0)
+    f = tot[:8] / tot[:8].sum()
+    w = np.clip((np.median(f) / np.maximum(f, 1e-9)) ** 0.5, 0.5, 5.0)
+    p.write_text(json.dumps({"freq": f.tolist(), "weights": w.tolist(), "unseen_share": float(tot[8] / tot.sum())}))
+    return w.tolist()
+
+
+@torch.no_grad()
+def quick_val(model, loader, dev, max_batches=999) -> dict:
+    model.eval()
+    acc = SegAccumulator(device=dev)
+    for i, b in enumerate(loader):
+        if i >= max_batches:
+            break
+        x = prepare(b, dev, train=False)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out = model(x["images"], x["rig"], x["pix_valid"])
+        prob = torch.softmax(upsample_to_fine(crop_gt(out["logits"])), 1)
+        acc.add(prob, x["codes"])
+    return acc.summary()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", default="m1_base")
+    ap.add_argument("--steps", type=int, default=40000)
+    ap.add_argument("--bs", type=int, default=8)
+    ap.add_argument("--lr", type=float, default=4e-4)
+    ap.add_argument("--bb-lr-mult", type=float, default=0.1)
+    ap.add_argument("--wd", type=float, default=0.05)
+    ap.add_argument("--warmup", type=int, default=1500)
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--val-every", type=int, default=2000)
+    ap.add_argument("--ckpt-every", type=int, default=2000)
+    ap.add_argument("--backbone", default="dinov3_convnext_tiny")
+    ap.add_argument("--freeze-backbone-steps", type=int, default=2000)
+    ap.add_argument("--init-bev", default="")
+    ap.add_argument("--init", default="", help="full model checkpoint to start from")
+    ap.add_argument("--p-virtual", type=float, default=0.7)
+    ap.add_argument("--rig-filter", default="", help="train only on rig A or B (cross-rig experiment)")
+    ap.add_argument("--refresh-every", type=int, default=1000)
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    dev = "cuda"
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    cfg = MapperConfig(backbone=args.backbone)
+    run = RunDir(args.run, "train_m1", {"args": vars(args), "model": asdict(cfg)})
+    model = Mapper(cfg).to(dev)
+    if args.init:
+        sd = torch.load(args.init, map_location="cpu", weights_only=False)
+        model.load_state_dict(sd.get("ema", sd.get("model", sd)), strict=False)
+    if args.init_bev:
+        sd = torch.load(args.init_bev, map_location="cpu", weights_only=False)
+        bev = {k[len("bev."):]: v for k, v in sd["ema"].items() if k.startswith("bev.")}
+        missing, unexpected = model.bev.load_state_dict(bev, strict=False)
+        run.log({"init_bev": args.init_bev, "missing": missing, "unexpected": unexpected})
+    n_par = sum(p.numel() for p in model.parameters())
+    named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    bb = [p for n, p in named if n.startswith("backbone.m.")]
+    groups = []
+    for is_bb, mult in ((True, args.bb_lr_mult), (False, 1.0)):
+        sel = [(n, p) for n, p in named if n.startswith("backbone.m.") == is_bb]
+        dec = [p for n, p in sel if p.ndim > 1]                      # no weight decay on norms, biases, tokens
+        nod = [p for n, p in sel if p.ndim <= 1]
+        groups += [{"params": dec, "lr_mult": mult, "weight_decay": args.wd},
+                   {"params": nod, "lr_mult": mult, "weight_decay": 0.0}]
+    opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd, betas=(0.9, 0.99))
+    ema = EMA(model)
+    model.enable_compile()
+    step = 0
+    best = -1.0
+    if args.resume and (run.dir / "ckpt_last.pt").exists():
+        sd = torch.load(run.dir / "ckpt_last.pt", map_location="cpu", weights_only=False)
+        model.load_state_dict(sd["model"])
+        ema.model.load_state_dict(sd["ema"])
+        opt.load_state_dict(sd["opt"])
+        step, best = sd["step"], sd.get("best", -1.0)
+    cw = torch.tensor(class_weights(), device=dev)
+
+
+    def train_recs():
+        tr, _ = train_val_split(available("train"))
+        return [r for r in tr if r.rig == args.rig_filter] if args.rig_filter else tr
+
+    def make_loader():
+        recs = train_recs()
+        ds = FrameDataset("train", stride=2, recs=recs)
+        return recs, ds, DataLoader(ds, batch_size=args.bs, shuffle=True, num_workers=args.workers, pin_memory=True,
+                                    drop_last=True, persistent_workers=False, prefetch_factor=4)
+
+    recs, ds, dl = make_loader()
+    # model selection on held-out TRAIN clips (both rigs); the eval split is only used for reporting
+    _, vrecs = train_val_split(available("train"))
+    vds = FrameDataset("train", recs=vrecs, random_t=False, frames=[30, 90, 150])
+    vdl = DataLoader(vds, batch_size=8, shuffle=False, num_workers=4)
+    run.log({"event": "start", "params_M": n_par / 1e6, "train_clips": len(recs), "train_items": len(ds),
+             "val_frames": len(vds)})
+    aug = AugConfig(p_virtual=args.p_virtual)
+    gen = torch.Generator().manual_seed(args.seed + step)
+    model.train()
+    t_last = time.time()
+    agg = {}
+    while step < args.steps:
+        if step > 0 and len(train_recs()) != len(recs):         # frames still arriving: refresh
+            recs, ds, dl = make_loader()
+            run.log({"event": "refresh", "train_clips": len(recs), "step": step})
+        for b in dl:
+            if step >= args.steps:
+                break
+            frozen = step < args.freeze_backbone_steps
+            for p in bb:
+                p.requires_grad_(not frozen)
+            lr = cosine_lr(step, args.steps, args.warmup, args.lr)
+            for g in opt.param_groups:
+                g["lr"] = lr * g["lr_mult"]
+            x = prepare(b, dev, train=True, aug=aug, gen=gen)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                out = model(x["images"], x["rig"], x["pix_valid"])
+            L = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw)
+            opt.zero_grad(set_to_none=True)
+            L["loss"].backward()
+            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            ema.update(model, step)
+            step += 1
+            for k in ("loss", "ce", "dice", "cov"):
+                agg[k] = agg.get(k, 0.0) + float(L[k])
+            agg["n"] = agg.get("n", 0) + 1
+            if step % 50 == 0:
+                dt = time.time() - t_last
+                t_last = time.time()
+                rec = {k: v / agg["n"] for k, v in agg.items() if k != "n"}
+                rec.update({"step": step, "lr": lr, "gnorm": float(gn), "it_s": 50 / dt,
+                            "mem_GB": torch.cuda.max_memory_allocated() / 1e9, "virtual": x["virtual"],
+                            "n_cam": int(x["images"].shape[1]), "img_hw": list(x["images"].shape[-2:])})
+                run.log(rec)
+                run.progress(step, args.steps, loss=rec["loss"], best_mIoU=best)
+                agg = {}
+            if step % args.val_every == 0 or step == args.steps:
+                s = quick_val(ema.model, vdl, dev)
+                model.train()
+                run.log({"step": step, "val": {"mIoU": s["mIoU"], "mIoU_all8": s["mIoU_all8"], "iou": s["iou"],
+                                               "ece": s["ece"], "by_range": {k: v["mIoU"] for k, v in s["by_range"].items()}}})
+                if s["mIoU"] > best:
+                    best = s["mIoU"]
+                    run.save({"ema": ema.model.state_dict(), "step": step, "cfg": asdict(cfg), "val": s}, "ckpt_best.pt")
+            if step % args.refresh_every == 0 and len(train_recs()) != len(recs):
+                break
+            if step % args.ckpt_every == 0 or step == args.steps:
+                run.save({"model": model.state_dict(), "ema": ema.model.state_dict(), "opt": opt.state_dict(),
+                          "step": step, "best": best, "cfg": asdict(cfg)}, "ckpt_last.pt")
+    run.progress(step, args.steps, status="done", best_mIoU=best)
+    run.log({"event": "done", "best_mIoU": best})
+
+
+if __name__ == "__main__":
+    main()

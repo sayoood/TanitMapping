@@ -1,0 +1,131 @@
+#!/usr/bin/env python
+"""Structural agnosticism properties of Mode 1, checked numerically (paper Sec. 4, Prop. 1).
+
+  python tests/test_agnostic_props.py [--ckpt runs/m1_v1/ckpt_best.pt]
+
+  P1a  permutation invariance:  f({A, B, C}) == f({C, A, B})                      (all cells, logits)
+  P1b  non-interference:        f({A}) == f({A, Z})  when camera Z sees none of the map grid
+  P1c  locality:                adding camera B changes only cells inside B's footprint (+ BEV receptive field)
+  P2   determinism of rig compilation: deploy graph (frozen geometry) == training graph
+
+Writes runs/eval/props/<name>.json.  Exits non-zero if a property fails.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tanitmap import paths  # noqa: E402
+from tanitmap.data import calib, corpus  # noqa: E402
+from tanitmap.deploy.runtime import DeployM1  # noqa: E402
+from tanitmap.geometry.virtual import crop_rows, roi_top  # noqa: E402
+from tanitmap.models.mapper import Mapper, MapperConfig, crop_gt  # noqa: E402
+
+H, W = 320, 960
+
+
+def rig_for(clip_id: str, cams: list[str], dev="cuda") -> dict:
+    arrs = [calib.cam_arrays(clip_id, c, 0.5) for c in cams]
+    r = {k: torch.stack([torch.as_tensor(a[k]) for a in arrs])[None].to(dev) for k in arrs[0]}
+    r = {k: (v.long() if k == "kind" else v.double()) for k, v in r.items()}
+    top = roi_top(r).clamp(max=540 - H).round()
+    return {k: (v.float() if v.dtype == torch.float64 else v) for k, v in crop_rows(r, top, H).items()}
+
+
+def sub(rig: dict, idx: list[int]) -> dict:
+    return {k: v[:, idx] for k, v in rig.items()}
+
+
+@torch.no_grad()
+def run(m, imgs, rig):
+    out = m(imgs, rig)
+    return out["logits"].float(), out["b04"].float(), out["b08"].float()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", default="")
+    ap.add_argument("--name", default="")
+    a = ap.parse_args()
+    torch.manual_seed(0)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    m = Mapper(MapperConfig(pretrained=not a.ckpt))
+    if a.ckpt:
+        sd = torch.load(paths.ROOT / a.ckpt, map_location="cpu", weights_only=False)
+        w = sd.get("ema", sd.get("model"))
+        if any(k.startswith("m1.") for k in w):
+            w = {k[3:]: v for k, v in w.items() if k.startswith("m1.")}
+        m.load_state_dict(w)
+    m = m.cuda().eval()
+    clip = corpus.by_split("eval")[0].clip_id
+    cams = [corpus.FRONT, "camera_cross_left_120fov", "camera_cross_right_120fov", "camera_rear_tele_30fov"]
+    rig = rig_for(clip, cams)
+    imgs = torch.rand(1, len(cams), 3, H, W, device="cuda")
+    res = {"name": a.name or (Path(a.ckpt).parent.name if a.ckpt else "pretrained_init"), "ckpt": a.ckpt}
+    ok = True
+
+    # the rear tele camera must see none of the forward map grid
+    g = m.geometry(sub(rig, [3]), (H, W))
+    n_vis = int(g["g4"]["valid"].sum() + g["g8"]["valid"].sum())
+    res["rear_tele_visible_samples"] = n_vis
+
+    # P1a permutation invariance (3 cameras)
+    L1, b4a, _ = run(m, imgs[:, [0, 1, 2]], sub(rig, [0, 1, 2]))
+    L2, b4b, _ = run(m, imgs[:, [2, 0, 1]], sub(rig, [2, 0, 1]))
+    d = float((L1 - L2).abs().max())
+    res["P1a_permutation_max_abs_logit_diff"] = d
+    res["P1a_permutation_lift_diff"] = float((b4a - b4b).abs().max())
+    ok &= d < 1e-3
+
+    # P1b non-interference (front vs front + camera that sees nothing)
+    L1, b41, b81 = run(m, imgs[:, [0]], sub(rig, [0]))
+    L2, b42, b82 = run(m, imgs[:, [0, 3]], sub(rig, [0, 3]))
+    d = float((L1 - L2).abs().max())
+    res["P1b_noninterference_max_abs_logit_diff"] = d
+    res["P1b_noninterference_lift_diff"] = max(float((b41 - b42).abs().max()), float((b81 - b82).abs().max()))
+    ok &= (d < 1e-3) and n_vis == 0
+
+    # P1c locality: front vs front + cross-left; lifted features change only where cross-left has samples
+    _, b4f, _ = run(m, imgs[:, [0]], sub(rig, [0]))
+    _, b4fl, _ = run(m, imgs[:, [0, 1]], sub(rig, [0, 1]))
+    gl = m.geometry(sub(rig, [1]), (H, W))["g4"]["valid"].any(2).view(-1)          # cells cross-left sees
+    changed = ((b4f - b4fl).abs().amax(1).view(-1) > 1e-4)
+    res["P1c_changed_cells"] = int(changed.sum())
+    res["P1c_changed_outside_footprint"] = int((changed & ~gl.to(changed.device)).sum())
+    ok &= res["P1c_changed_outside_footprint"] == 0
+
+    # P2 rig compilation equivalence (deploy graph vs training graph), single front camera, fp32
+    dm = DeployM1(m, sub(rig, [0]), (H, W)).cuda().eval()
+    with torch.no_grad():
+        Ld = dm(imgs[0, [0]]).float()
+    d = float((crop_gt(L1) - Ld).abs().max())
+    res["P2_deploy_vs_train_max_abs_logit_diff"] = d
+    ok &= d < 1e-3
+
+    # per-cell view counts (cameras seeing a 0.4 m cell at any anchor) for real 1/3/7-camera rigs (Corollary 1)
+    sets = {1: [corpus.FRONT], 3: [corpus.FRONT, "camera_cross_left_120fov", "camera_cross_right_120fov"],
+            7: corpus.CAMERAS_PAI}
+    hist = {}
+    for n, cs in sets.items():
+        gg = m.geometry(rig_for(clip, cs), (H, W))["g4"]["valid"]                      # (1, N, K, P)
+        cnt = gg.any(2).sum(1).view(-1)
+        hist[str(n)] = {str(int(k)): int((cnt == k).sum()) for k in range(1, n + 1) if int((cnt == k).sum()) > 0}
+    res["view_count_hist"] = hist
+
+    res["pass"] = bool(ok)
+    od = paths.RUNS / "eval" / "props"
+    od.mkdir(parents=True, exist_ok=True)
+    (od / f"{res['name']}.json").write_text(json.dumps(res, indent=1))
+    print(json.dumps(res, indent=1))
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,116 @@
+"""Mode 1 model (TanitMap-M1): any camera set -> BEV semantic map of the current frame.
+
+images (B, N, 3, H, W) + rig tensor (B, N) -> logits (B, 8, 512, 320) on the 0.2 m model grid.
+
+  shared image encoder (DINOv3 ConvNeXt-T + FPN)     strides 4 and 8, camera-blind
+  geometry-grounded set lifting                      stride 8 -> 0.8 m grid, stride 4 -> 0.4 m grid
+  BEV U-Net (0.4 / 0.8 / 1.6 / 3.2 m + transformer)  -> 0.4 m logits + 0.2 m refinement
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from ..geometry.bev import BevGrid
+from .backbone import Backbone, FPNNeck
+from .bevnet import BEVNet
+from .lifter import GeoLifter
+
+GRID08 = BevGrid(0.8, 0.0, 102.4, 32.0)    # 128 x 80
+GRID04 = BevGrid(0.4, 0.0, 102.4, 32.0)    # 256 x 160
+GRID02 = BevGrid(0.2, 0.0, 102.4, 32.0)    # 512 x 320 (output)
+# GT window (x 0..100, y -30..30) inside the 0.2 m model grid
+GT_ROWS02 = (0, 500)
+GT_COLS02 = (10, 310)
+
+
+@dataclass
+class MapperConfig:
+    backbone: str = "dinov3_convnext_tiny"
+    pretrained: bool = True
+    c8: int = 128
+    c4: int = 32
+    heads8: int = 4
+    heads4: int = 2
+    elev8: tuple = (-2.0, -1.0, 0.0, 1.0, 2.0)
+    elev4: tuple = (-1.0, 0.0, 1.0)
+    dims: tuple = (64, 160, 256, 384)
+    depths: tuple = (1, 2, 2, 1)
+    t_blocks: int = 4
+    n_classes: int = 8
+    freeze_stages: int = 2          # backbone stem + stages[0:2] (strides 4, 8) frozen: DINOv3 low-level features kept
+    ckpt_lift: bool = False
+    extra: dict = field(default_factory=dict)
+
+
+class Mapper(nn.Module):
+    def __init__(self, cfg: MapperConfig = MapperConfig()):
+        super().__init__()
+        self.cfg = cfg
+        self.backbone = Backbone(cfg.backbone, cfg.pretrained)
+        self.neck = FPNNeck(self.backbone.channels, cfg.c8, cfg.c4)
+        self.lift8 = GeoLifter(cfg.c8, GRID08, cfg.elev8, cfg.heads8, stride=8)
+        self.lift4 = GeoLifter(cfg.c4, GRID04, cfg.elev4, cfg.heads4, stride=4)
+        self.bev = BEVNet(cfg.c4, cfg.c8, cfg.dims, cfg.depths, cfg.t_blocks, (GRID04.H, GRID04.W), 32, cfg.n_classes)
+        if cfg.freeze_stages > 0 and not self.backbone.is_vit:
+            frozen = ("embeddings",) + tuple(f"stages.{i}." for i in range(cfg.freeze_stages))
+            for n, p in self.backbone.m.named_parameters():
+                if n.startswith(frozen):
+                    p.requires_grad_(False)
+
+    # ------------------------------------------------------------------ pieces (reused by Mode 2 and deploy)
+    def image_features(self, images: torch.Tensor):
+        B, N = images.shape[:2]
+        f = self.backbone(images.flatten(0, 1))
+        p8, p4 = self.neck(f)
+        return p8.view(B, N, *p8.shape[1:]), p4.view(B, N, *p4.shape[1:])
+
+    @torch.no_grad()
+    def geometry(self, rig: dict, img_hw: tuple[int, int]) -> dict:
+        H, W = img_hw
+        h8, w8 = -(-H // 8), -(-W // 8)
+        h4, w4 = -(-H // 4), -(-W // 4)
+        return {"g8": self.lift8.geometry(rig, (h8, w8)), "g4": self.lift4.geometry(rig, (h4, w4))}
+
+    def lift(self, images, rig, pix_valid=None, geo=None):
+        """-> (b04 (B, c4, 256, 160), b08 (B, c8, 128, 80))."""
+        H, W = images.shape[-2:]
+        p8, p4 = self.image_features(images)
+        if geo is None:
+            geo = self.geometry(rig, (H, W))
+        v8 = v4 = None
+        if pix_valid is not None:
+            pv = pix_valid.flatten(0, 1).float()
+            v8 = F.adaptive_avg_pool2d(pv, p8.shape[-2:]).view(*pix_valid.shape[:2], 1, *p8.shape[-2:])
+            v4 = F.adaptive_avg_pool2d(pv, p4.shape[-2:]).view(*pix_valid.shape[:2], 1, *p4.shape[-2:])
+        if self.training and self.cfg.ckpt_lift:
+            b08 = checkpoint(self.lift8, p8, geo["g8"], v8, use_reentrant=False)
+            b04 = checkpoint(self.lift4, p4, geo["g4"], v4, use_reentrant=False)
+        else:
+            b08 = self.lift8(p8, geo["g8"], v8)
+            b04 = self.lift4(p4, geo["g4"], v4)
+        return b04, b08
+
+    def enable_compile(self):
+        """torch.compile the fixed-shape BEV network (1.6x on Thor).  Stored outside the module tree so
+        state_dict keys and EMA copies are unaffected."""
+        object.__setattr__(self, "_bev_fn", torch.compile(self.bev))
+
+    def run_bev(self, b04, b08):
+        fn = self.__dict__.get("_bev_fn")
+        return fn(b04, b08) if (fn is not None and self.training) else self.bev(b04, b08)
+
+    def forward(self, images: torch.Tensor, rig: dict, pix_valid: torch.Tensor | None = None, geo: dict | None = None):
+        b04, b08 = self.lift(images, rig, pix_valid, geo)
+        out = self.run_bev(b04, b08)
+        out["b04"], out["b08"] = b04, b08
+        return out
+
+
+def crop_gt(x: torch.Tensor) -> torch.Tensor:
+    """Model 0.2 m grid (.., 512, 320) -> GT window (.., 500, 300)."""
+    return x[..., GT_ROWS02[0]:GT_ROWS02[1], GT_COLS02[0]:GT_COLS02[1]]

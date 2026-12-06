@@ -1,0 +1,45 @@
+% TanitMap architecture (dataset-free schematic, TikZ)
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\scriptsize, >={Stealth[length=2mm]}, node distance=6mm,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=8mm, inner sep=3pt, fill=white},
+  cam/.style={box, fill=blue!6, text width=12mm},
+  enc/.style={box, fill=teal!10, text width=22mm},
+  lift/.style={box, fill=orange!14, text width=34mm},
+  bev/.style={box, fill=violet!10, text width=24mm},
+  tmp/.style={box, fill=green!10, text width=34mm},
+  agg/.style={box, fill=gray!12, text width=28mm},
+  lab/.style={font=\tiny\itshape, text=black!65}
+]
+% cameras
+\node[cam] (c1) at (0, 1.4) {cam 1\\\tiny f-theta};
+\node[cam] (c2) at (0, 0.1) {cam 2\\\tiny pinhole};
+\node[cam] (cn) at (0,-1.4) {cam $N$\\\tiny any model};
+\node at (0,-0.65) {$\vdots$};
+\node[lab, anchor=north] at (0, -2.0) {1, 3, 7, \dots\ cameras};
+% shared encoder
+\node[enc] (e) at (3.0, 0.1) {shared encoder\\DINOv3 ConvNeXt-T\\+ FPN (stride 8, 4)};
+\foreach \c in {c1,c2,cn} \draw[->] (\c.east) -- (e.west);
+% lifting
+\node[lift] (l) at (7.3, 0.1) {\textbf{Geometry-Grounded Set Lifting}\\sample $F_i(u_{igk})$ + MLP$(\gamma_{igk})$\\
+masked softmax pooling over $(i,k)$\\null token where unseen};
+\draw[->] (e.east) -- (l.west);
+% geometry
+\node[box, fill=yellow!12, text width=40mm] (geo) at (7.3, 2.3) {rig $\{\pi_i,\pi_i^{-1},T_i\}$ $\to$ $u_{igk}$, $v_{igk}$,
+descriptor $\gamma$: range, grazing, off-axis, JFE $\|\partial u/\partial x\|$, $\|\partial u/\partial y\|$, azimuth};
+\draw[->] (geo.south) -- (l.north);
+\node[lab, anchor=north] at (7.3, -0.95) {permutation invariant, non-interfering};
+% BEV
+\node[bev] (b) at (11.6, 0.1) {BEV U-Net\\0.4/0.8/1.6/3.2 m\\+ transformer @ 3.2 m\\(init: map prior)};
+\draw[->] (l.east) -- node[above, lab]{0.4 m, 0.8 m} (b.west);
+\node[box, fill=red!8, text width=20mm] (out) at (15.0, 0.1) {map logits\\0.2 m, 8 classes\\+ coverage};
+\draw[->] (b.east) -- (out.west);
+% Mode 2
+\node[tmp] (m2) at (11.6, -2.3) {\textbf{Mode 2}: memory $S_{t-1}$, warp $\mathcal{W}(T_{t,t-1})$,
+correlate $\to\delta\in\mathfrak{se}(2)$, ConvGRU update};
+\draw[->, dashed] (l.south) |- (m2.west);
+\draw[->, dashed] (m2.north) -- node[right, lab]{$S_t$} (b.south);
+% Mode 3
+\node[agg] (m3) at (15.0, -2.3) {\textbf{Mode 3}: world canvas, $\SE(2)$ registration, log-linear pool $\softmax(A/W)$};
+\draw[->, dashed] (out.south) -- (m3.north);
+\end{tikzpicture}}
