@@ -109,6 +109,8 @@ export interface Job {
   alive: boolean
   progress?: RunProgress
   log_tail: string[]
+  /** started outside the UI (pipeline script or shell): listed, but not stoppable from here */
+  external?: boolean
 }
 export interface LabelGeom {
   type: 'Polygon' | 'Rect' | 'Point'

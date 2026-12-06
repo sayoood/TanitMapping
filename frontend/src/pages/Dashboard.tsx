@@ -86,11 +86,12 @@ export default function Dashboard() {
         </Card>
         <Card title={`Active jobs (${activeJobs.length})`} actions={<Link to="/pipelines">Manage</Link>}>
           {jobs.error && <ErrorBox msg={jobs.error} retry={jobs.reload} />}
-          {jobs.data && !activeJobs.length && <Empty title="No jobs running" hint="Jobs launched from the UI show up here with progress and ETA." />}
+          {jobs.data && !activeJobs.length && <Empty title="No jobs running" hint="Training, evaluation and data jobs on thor3 show up here with progress and ETA, whether started from the UI or by a pipeline." />}
           {activeJobs.map((j) => (
             <div key={j.id} className="run-row">
               <div className="run-main">
-                <b>{j.type}</b> <span className="mono dim">{j.id}</span>
+                <b>{j.type}</b> <span className="mono dim">{j.run_dir ?? j.id}</span>
+                {j.external && <span className="tag">pipeline</span>}
                 <span className="dim">started {ago(j.started)}</span>
               </div>
               {j.progress ? <Progress value={j.progress.total ? j.progress.step / j.progress.total : 0} thin label={`${j.progress.step} / ${j.progress.total} - ETA ${dur(j.progress.eta_s)}`} /> : <Progress value={0} thin label="no progress file" />}

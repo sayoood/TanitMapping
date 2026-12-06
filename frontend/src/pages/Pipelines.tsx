@@ -140,12 +140,13 @@ function JobCard({ j, onStop }: { j: Job; onStop: (j: Job) => void }) {
         <b>{j.type}</b>
         <span className="mono dim">{j.id}</span>
         <span className={`tag ${j.alive ? 'ok' : j.stopped ? 'warn' : ''}`}>{j.alive ? 'running' : j.stopped ? 'stopped' : 'finished'}</span>
+        {j.external && <span className="tag" title="started by a pipeline script or a shell on thor3">pipeline</span>}
         <span className="dim">started {ago(j.started)}</span>
         <span className="grow" />
         <button className="btn sm ghost" onClick={() => setOpen(!open)}>
           {open ? 'hide log' : 'show log'}
         </button>
-        {j.alive && (
+        {j.alive && !j.external && (
           <button className="btn sm danger" onClick={() => onStop(j)}>
             Stop
           </button>
