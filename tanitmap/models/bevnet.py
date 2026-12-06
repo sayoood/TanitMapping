@@ -3,8 +3,9 @@
 Input grid 0.4 m (256 x 160 cells: x 0..102.4 m, y -32..32 m); output 0.2 m (512 x 320).
 
 Designed for a bandwidth-bound device (Jetson Thor, ~273 GB/s unified memory): compute sits at coarse
-resolutions; the 0.2 m output is a light refinement (pixel-shuffle + near-range stride-4 evidence) added to
-upsampled coarse logits, so the high-resolution stage moves few bytes.
+resolutions; the 0.2 m output is a light refinement (pixel-shuffle, plus optionally near-range stride-4 evidence
+lifted directly to 0.2 m, MapperConfig.near02) added to upsampled coarse logits, so the high-resolution stage
+moves few bytes.
 The same network is pretrained as a masked map autoencoder on ground-truth maps alone (Stage 0, map prior).
 """
 from __future__ import annotations
@@ -71,11 +72,13 @@ class BEVNet(nn.Module):
 
     x04: lifted stride-4 evidence on the 0.4 m grid (B, c04, 256, 160)
     x08: lifted stride-8 evidence on the 0.8 m grid (B, c08, 128, 80), merged at the 0.8 m level.
+    x02: optional lifted stride-4 evidence on the near part of the 0.2 m grid (B, c02, h, 320), rows 0..h-1,
+         added to the refinement features.
     Output logits on the 0.2 m grid (512 x 320) = upsampled 0.4 m logits + a light pixel-shuffle refinement.
     """
 
     def __init__(self, c04: int = 32, c08: int = 128, dims=(64, 160, 256, 384), depths=(1, 2, 2, 1),
-                 t_blocks: int = 4, grid_hw=(256, 160), c_hr: int = 32, n_classes: int = 8):
+                 t_blocks: int = 4, grid_hw=(256, 160), c_hr: int = 32, n_classes: int = 8, c02: int = 0):
         super().__init__()
         H, W = grid_hw
         self.register_buffer("pos", fourier_pos(H, W), persistent=False)
@@ -100,6 +103,10 @@ class BEVNet(nn.Module):
         self.hr_out = nn.Conv2d(c_hr, n_classes + 1, 1)
         nn.init.zeros_(self.hr_out.weight)
         nn.init.zeros_(self.hr_out.bias)
+        if c02:                         # zero-initialised: a network with the near level starts as one without it
+            self.near = nn.Conv2d(c02, c_hr, 1)
+            nn.init.zeros_(self.near.weight)
+            nn.init.zeros_(self.near.bias)
         self.n_classes = n_classes
 
     def encode(self, x04: torch.Tensor, x08: torch.Tensor) -> list[torch.Tensor]:
@@ -118,16 +125,19 @@ class BEVNet(nn.Module):
         feats.append(t.transpose(1, 2).reshape(B, C, h, w))
         return feats
 
-    def decode(self, feats: list[torch.Tensor]) -> dict:
+    def decode(self, feats: list[torch.Tensor], x02: torch.Tensor | None = None) -> dict:
         x = feats[-1]
         for j, i in enumerate((2, 1, 0)):
             x = F.interpolate(self.up[j](x), size=feats[i].shape[-2:], mode="bilinear", align_corners=False) + feats[i]
             x = self.dec[j](x)
         coarse = self.coarse(x)                                                  # (B, 9, 256, 160)
         up = F.interpolate(coarse, scale_factor=2, mode="bilinear", align_corners=False)
-        y = self.hr_out(self.hr_conv(F.pixel_shuffle(self.hr(x), 2)))           # (B, 9, 512, 320)
+        h = F.pixel_shuffle(self.hr(x), 2)                                      # (B, c_hr, 512, 320)
+        if x02 is not None:                                                      # near rows: direct 0.2 m evidence
+            h = h + F.pad(self.near(x02.to(h.dtype)), (0, 0, 0, h.shape[-2] - x02.shape[-2]))
+        y = self.hr_out(self.hr_conv(h))                                         # (B, 9, 512, 320)
         out = up + y
         return {"logits": out[:, :self.n_classes], "cov_logit": out[:, self.n_classes:], "coarse": coarse, "feat04": x}
 
-    def forward(self, x04, x08):
-        return self.decode(self.encode(x04, x08))
+    def forward(self, x04, x08, x02=None):
+        return self.decode(self.encode(x04, x08), x02)

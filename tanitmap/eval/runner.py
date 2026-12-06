@@ -29,6 +29,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from .. import paths
+from ..data import corpus
 from ..data.batch import prepare_eval_rig
 from ..data.datasets import FrameDataset, MultiCamFrameDataset, available, available_multicam, train_val_split
 from ..geometry.bev import N_CLASSES, NOT_SEEN, se2_from_se3, warp_bev, BevGrid
@@ -188,12 +189,15 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
     variants = suite.get("variants") or {"nominal": None}
     multicam = sorted({c for v in variants.values() if v for c in v.get("real_cams", []) + v.get("dt_cams", [])})
     split = suite.get("split", "eval")
+    prep = (getattr(m1.cfg, "extra", None) or {}).get("prep")    # the model's own data preparation
+    source = (prep or {}).get("source", "")                        # native-resolution packs (front camera only)
     if split == "holdout":                       # the train clips held out for model selection (train_val_split)
         recs = train_val_split(available("train"))[1]
         recs = [r for r in recs if all(r.frames_path(c).exists() for c in multicam)]
     else:
         recs = available_multicam(split, multicam) if multicam else available(split)
-    prep = (getattr(m1.cfg, "extra", None) or {}).get("prep")    # the model's own data preparation
+    if source:
+        recs = [r for r in recs if r.frames_path(corpus.FRONT, source).exists()]
     if suite.get("rig"):                                           # cross-rig experiments: one mounting variant
         recs = [r for r in recs if r.rig == suite["rig"]]
     recs = recs[:: suite.get("clip_stride", 1)]
@@ -225,7 +229,8 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                         continue
                     gt_clip = ds.gt
                 else:
-                    ds = FrameDataset(rec.split, recs=[rec], random_t=False, frames=frames)
+                    ds = FrameDataset(rec.split, recs=[rec], random_t=False, frames=frames, source=source)
+                    frames = [t for _, t in ds.items]
                     gt_clip = ds.clips[0]
                 dl = DataLoader(ds, batch_size=16 if not (vspec and vspec.get("real_cams")) else 4, shuffle=False,
                                 num_workers=4)

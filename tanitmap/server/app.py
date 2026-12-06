@@ -72,7 +72,7 @@ def status():
         freq = int(Path("/sys/class/devfreq/gpu-gpc-0/cur_freq").read_text()) / 1e6
     except Exception:
         freq = None
-    n_frames = len(list(paths.FRAMES.glob("*.jpk"))) if paths.FRAMES.exists() else 0
+    n_frames = len([f for f in paths.FRAMES.glob("*.jpk") if ".b1080." not in f.name]) if paths.FRAMES.exists() else 0
     return {"time": time.time(), "disk_free_GB": du.free / 1e9, "disk_total_GB": du.total / 1e9, "mem_GB": mem,
             "gpu": gpu, "gpu_mhz": freq, "load": Path("/proc/loadavg").read_text().split()[:3],
             "frames_clips": n_frames, "gt_clips": len(corpus.load_index())}

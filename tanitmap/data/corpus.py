@@ -43,8 +43,10 @@ class ClipRecord:
     def gt_path(self) -> Path:
         return paths.GT_DIR / f"{self.sha12}.sam3mapgt.npz"
 
-    def frames_path(self, camera: str = FRONT) -> Path:
-        return paths.FRAMES / f"{self.clip_id}.{camera}.jpk"
+    def frames_path(self, camera: str = FRONT, source: str = "") -> Path:
+        """JPEG pack of a camera.  source "" = the 960x540 packs on the full 10 Hz grid; "b1080" = the native-
+        resolution ground band (scripts/data/fetch_frames.py --res 1080)."""
+        return paths.FRAMES / (f"{self.clip_id}.{camera}.{source}.jpk" if source else f"{self.clip_id}.{camera}.jpk")
 
 
 @lru_cache(maxsize=1)

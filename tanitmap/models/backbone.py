@@ -1,4 +1,4 @@
-"""Image encoder: a DINOv3 foundation backbone (ConvNeXt-T by default, ViT-S/16 as an option) + FPN neck.
+"""Image encoder: a DINOv3 foundation backbone (ConvNeXt-T by default; ConvNeXt-S, ViT-S/16 as options) + FPN neck.
 
 The encoder is shared by every camera and never sees camera identity or calibration: it is a purely local,
 translation-equivariant function of pixels, so it can run on any number of cameras of any size.
@@ -14,6 +14,7 @@ STD = (0.229, 0.224, 0.225)
 
 BACKBONES = {
     "dinov3_convnext_tiny": "facebook/dinov3-convnext-tiny-pretrain-lvd1689m",
+    "dinov3_convnext_small": "facebook/dinov3-convnext-small-pretrain-lvd1689m",   # same widths, 27 blocks in stage 3
     "dinov3_vits16": "facebook/dinov3-vits16-pretrain-lvd1689m",
     "dinov3_vitb16": "facebook/dinov3-vitb16-pretrain-lvd1689m",
 }

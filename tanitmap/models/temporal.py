@@ -113,7 +113,7 @@ class TemporalMapper(nn.Module):
     def step(self, images, rig, state: dict | None, T_prior: torch.Tensor | None, dt: torch.Tensor,
              pix_valid=None, geo=None, correct: bool = True) -> tuple[dict, dict]:
         """One frame.  T_prior (B, 3, 3): SE(2) mapping previous-rig xy -> current-rig xy (from odometry)."""
-        b04, b08 = self.m1.lift(images, rig, pix_valid, geo)
+        b04, b08, b02 = self.m1.lift(images, rig, pix_valid, geo)       # b02: near 0.2 m level, current frame only
         B = b08.shape[0]
         dtp = b08.dtype
         info = {}
@@ -136,7 +136,7 @@ class TemporalMapper(nn.Module):
         dtv = dt.view(B, 1, 1, 1).to(dtp)
         S08 = self.refine08(self.gru08(S08p, b08, torch.cat([torch.log1p(E08p), dtv.expand_as(E08p)], 1)))
         S04 = self.gru04(S04p, b04, torch.cat([torch.log1p(E04p), dtv.expand_as(E04p)], 1))
-        out = self.m1.run_bev(S04, S08)
+        out = self.m1.run_bev(S04, S08, b02)
         info["T_used"] = T
         new = {"S04": S04, "S08": S08, "E04": torch.clamp(E04p * 0.97 + 1.0, max=50.0),
                "E08": torch.clamp(E08p * 0.97 + 1.0, max=50.0), **info}

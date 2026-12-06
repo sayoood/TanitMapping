@@ -16,17 +16,30 @@ from .jpk import JpkReader
 GTPACK = paths.DATA / "gtpack"
 
 
+def pack_rows(path) -> list[int] | None:
+    """GT rows held by a frame pack that keeps only some of them (native-resolution packs of training clips),
+    None for a pack on the full 10 Hz grid."""
+    return JpkReader(path).header.get("gt_t")
+
+
 class _Clip:
-    def __init__(self, rec: corpus.ClipRecord, camera: str = corpus.FRONT):
+    """One clip: frames of one camera and the GT.  source "" = the 960x540 packs; "b1080" = the native-resolution
+    ground band (1920 px wide, rows from its crop_top down; training clips keep every 4th GT row)."""
+
+    def __init__(self, rec: corpus.ClipRecord, camera: str = corpus.FRONT, source: str = ""):
         self.rec = rec
         self.camera = camera
+        self.source = source
         self._img = None
         self._gt = None
+        self._row = None
 
     @property
     def img(self) -> JpkReader:
         if self._img is None:
-            self._img = JpkReader(self.rec.frames_path(self.camera))
+            self._img = JpkReader(self.rec.frames_path(self.camera, self.source))
+            gt_t = self._img.header.get("gt_t")
+            self._row = None if gt_t is None else {t: j for j, t in enumerate(gt_t)}
         return self._img
 
     @property
@@ -43,8 +56,12 @@ class _Clip:
         return np.array(self.gt.header["T_world_rig"][t], np.float64)
 
     def sample(self, t: int) -> dict:
-        img = self.img.decode(t)
-        cam = calib.cam_arrays(self.rec.clip_id, self.camera, self.img.header["scale"])
+        h = self.img.header
+        img = self.img.decode(t if self._row is None else self._row[t])
+        cam = calib.cam_arrays(self.rec.clip_id, self.camera, h["scale"])
+        if h.get("crop_top"):                     # band pack: the rows above crop_top are not stored
+            cam["pp"] = cam["pp"] - np.array([0.0, h["crop_top"] * h["scale"]])
+            cam["size"] = np.array([cam["size"][0], float(h["height"])])
         return {"img": torch.from_numpy(img).permute(2, 0, 1).contiguous(),
                 "codes": torch.from_numpy(self.codes(t).copy()),
                 "pose": torch.from_numpy(self.pose(t)),
@@ -52,22 +69,31 @@ class _Clip:
                 **{f"cam_{k}": torch.as_tensor(v) for k, v in cam.items()}}
 
 
-def available(split: str, camera: str = corpus.FRONT) -> list[corpus.ClipRecord]:
+def available(split: str, camera: str = corpus.FRONT, source: str = "") -> list[corpus.ClipRecord]:
     return [r for r in corpus.by_split(split)
-            if r.frames_path(camera).exists() and (GTPACK / f"{r.sha12}.gtk").exists()]
+            if r.frames_path(camera, source).exists() and (GTPACK / f"{r.sha12}.gtk").exists()]
 
 
 class FrameDataset(Dataset):
     """Random frames.  train: each index draws a random frame of its clip slot (stride = expected spacing)."""
 
     def __init__(self, split: str = "train", stride: int = 2, recs=None, random_t: bool = True,
-                 frames: list[int] | None = None):
-        self.recs = recs if recs is not None else available(split)
-        self.clips = [_Clip(r) for r in self.recs]
-        self.stride, self.random_t = stride, random_t
+                 frames: list[int] | None = None, source: str = ""):
+        """source "b1080": native-resolution band packs; a clip contributes the GT rows its pack holds (all of
+        them, or those in `frames`), without the random offset (its rows are already spread over the clip)."""
+        self.recs = recs if recs is not None else available(split, source=source)
+        self.clips = [_Clip(r, source=source) for r in self.recs]
+        self.stride, self.random_t, self.source = stride, random_t and not source, source
         self.items = []
         for ci, r in enumerate(self.recs):
             ts = frames if frames is not None else list(range(0, r.T, stride))
+            if source:
+                have = pack_rows(r.frames_path(corpus.FRONT, source))
+                if have is not None:
+                    have = set(have)
+                    ts = sorted(have) if frames is None else [t for t in ts if t in have]
+                elif frames is None:
+                    ts = list(range(r.T))
             self.items += [(ci, t) for t in ts if t < r.T]
 
     def __len__(self):

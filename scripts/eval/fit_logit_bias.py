@@ -58,11 +58,12 @@ def main():
     model, kind = load_checkpoint(str(paths.ROOT / a.ckpt), dev)
     m1 = model.m1 if kind == "m2" else model
     prep = (m1.cfg.extra or {}).get("prep")
-    _, va = train_val_split(available("train"))
+    source = (prep or {}).get("source", "")
+    _, va = train_val_split(available("train", source=source))
     halves = {"fit": va[0::2], "test": va[1::2]}
     data = {}
     for h, recs in halves.items():
-        ds = FrameDataset("train", recs=recs, random_t=False, frames=list(range(0, 201, a.frame_stride)))
+        ds = FrameDataset("train", recs=recs, random_t=False, frames=list(range(0, 201, a.frame_stride)), source=source)
         Ls, Ys = [], []
         with torch.no_grad():
             for b in DataLoader(ds, batch_size=4, shuffle=False, num_workers=2):

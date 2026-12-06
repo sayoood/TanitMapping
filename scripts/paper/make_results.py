@@ -128,9 +128,18 @@ def main():
             return f"{pr.get('step', 0):,}".replace(",", "{,}")
         except Exception:
             return "--"
+    def newest_run(*names: str) -> str:
+        """The newest finished run among names (later generations first), else the last name."""
+        for n in names:
+            try:
+                if json.loads((paths.RUNS / n / "progress.json").read_text()).get("status") == "done":
+                    return n
+            except Exception:
+                pass
+        return names[-1]
     L.append(macro("ResPriorSteps", steps(a.prior, "prior_v1")))
-    L.append(macro("ResMoneSteps", steps(a.m1run, "m1_v1")))
-    L.append(macro("ResMtwoSteps", steps(a.m2run, "m2_v1")))
+    L.append(macro("ResMoneSteps", steps(a.m1run, newest_run("m1_v2", "m1_v1"))))
+    L.append(macro("ResMtwoSteps", steps(a.m2run, newest_run("m2_v2", "m2_v1"))))
 
     pending = lambda lab, cap: (f"\\begin{{table}}[t]\\centering\\caption{{{cap}}}\\label{{{lab}}}"
                                 f"\\small\\emph{{Results pending.}}\\end{{table}}")
@@ -311,6 +320,34 @@ def main():
                                                r"model & step & A mIoU & A imag. & B mIoU & B imag.", abl)))
     else:
         L.append(macro("ResTabAblation", pending("tab:ablation", "Ablations: map prior and cross-rig training.")))
+
+    # ------------------------------------------------------------------ Mode-1 recipe study (scripts/pipeline_m1batch.sh)
+    dec_p = EVAL / "holdout" / "combo_decision.json"
+    if dec_p.exists():
+        dec = json.loads(dec_p.read_text())
+        what = {"m1x_band": "ground band stretched to the input rows", "m1x_scale": "wider scale range",
+                "m1x_rare": "heavier rare classes, per-frame Dice", "m1x_unfreeze": "all encoder stages trained",
+                "m1x_hires": "input $1.25\\times$ (960-px source)", "m1x_lift02": "0.2\\,m lifting level, $x<40$\\,m",
+                "m1x_convs": "ConvNeXt-S encoder", "m1x_1080": "input $1.25\\times$ from the native 1080p band"}
+        guard = dec.get("latency_guard", {})
+        rows = [f"baseline (main recipe) & {pct(dec['baseline']['mIoU'])} & & & \\\\ \\midrule"]
+        for run, e in dec["experiments"].items():
+            state = ("dropped (latency)" if run in guard.get("dropped", []) else
+                     "kept" if run in dec["kept"] else "--")
+            gain = "--" if e["gain"] is None else f"{100 * e['gain']:+.1f}"
+            rows.append(f"{what.get(run, esc(run))} & {pct(e['mIoU'])} & {gain} & "
+                        f"{num(e.get('cost_ratio'), '{:.2f}')} & {state}\\\\")
+        last = (guard.get("steps") or [{}])[-1]
+        cap = (f"Mode-1 recipe study: one change per run on the main learning-rate schedule, stopped at step "
+               f"{esc(dec['baseline']['run'].split('_s')[-1])} and compared with the main run's snapshot at that step "
+               f"on the held-out \\emph{{training}} clips (the evaluation split is not used to choose). Gain in mIoU "
+               f"points; cost = Mode-2 step time relative to the main recipe (front camera); a change is kept above "
+               f"{100 * dec['min_gain']:.1f} points if the combination stays within the {num(guard.get('budget_ms'), '{:.0f}')}\\,ms "
+               f"budget (predicted {num(last.get('pred_ms'))}\\,ms).")
+        L.append(macro("ResTabMoneBatch", table("tab:m1batch", cap, "lrrrl", r"change & mIoU & gain & cost & decision",
+                                                rows)))
+    else:
+        L.append(macro("ResTabMoneBatch", pending("tab:m1batch", "Mode-1 recipe study.")))
 
     # ------------------------------------------------------------------ geometry ablations (rig variants, real rigs)
     def snap(suite: str, run: str):

@@ -45,12 +45,16 @@ def infer(sha12: str, t: int, ckpt: str, rig_spec: dict | None) -> dict:
     if not str(full.resolve()).startswith(str(paths.RUNS.resolve())):
         raise ValueError("checkpoint must be under runs/")
     rec = clip_table()[sha12]
-    s = _Clip(rec).sample(int(t))
-    b = torch.utils.data.default_collate([s])
     with _gpu_lock:
         m, kind = model(str(full))
         m1 = m.m1 if kind == "m2" else m
-        x = prepare_eval_rig(b, "cuda", rig_spec or None, (getattr(m1.cfg, "extra", None) or {}).get("prep"))
+        prep = (getattr(m1.cfg, "extra", None) or {}).get("prep")
+        src = (prep or {}).get("source", "")
+        if src and not rec.frames_path(corpus.FRONT, src).exists():
+            src = ""                                   # native pack not fetched: the 960 pack (same scales)
+        s = _Clip(rec, source=src).sample(int(t))
+        b = torch.utils.data.default_collate([s])
+        x = prepare_eval_rig(b, "cuda", rig_spec or None, prep)
         torch.cuda.synchronize()
         t0 = time.time()
         with torch.autocast("cuda", dtype=torch.bfloat16):

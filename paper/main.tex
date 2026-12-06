@@ -201,7 +201,10 @@ The first two stages are frozen and the rest is fine-tuned at a reduced learning
 produces stride-8 ($C=128$) and stride-4 ($C=32$) maps. Weights are shared across cameras, so the encoder
 sees a batch of $N$ images and has no per-camera parameters. Each camera's image is cut to its geometric
 ground band: the rows that can contain road within 100\,m, computed from the calibration. Compute is
-therefore spent on the road.
+therefore spent on the road. Input scales are defined on a 960-pixel-wide reference image; a source of another
+width (for instance the native 1920-pixel frames) is resampled to that scale, with the calibration scaled
+alongside, so a scale means the same pixel density whatever the source. A ConvNeXt-S encoder (same stage
+widths, 27 instead of 9 blocks in the third stage) is a drop-in alternative (Sec.~\ref{sec:exp}).
 
 \subsection{Geometry-Grounded Set Lifting}
 For a BEV cell $g$ with centre $(x_g,y_g)$, horizontal range $\rho_g=\|(x_g,y_g)\|$ and hypothesis
@@ -245,7 +248,11 @@ which acts as a confidence. Section~\ref{sec:theory} analyses this operator.
 
 \paragraph{Multi-resolution lifting.} Stride-8 features are lifted to a 0.8\,m grid ($128\times80$) and
 stride-4 features to a 0.4\,m grid ($256\times160$), so that one feature pixel and one BEV cell have comparable
-footprints at the ranges where each matters.
+footprints at the ranges where each matters. An optional third level lifts the stride-4 features once more,
+directly to the 0.2\,m output grid for $x<40$\,m ($200\times320$ cells, own lifter weights): lane markings are
+about 0.15\,m wide, and only at short range does a camera resolve them laterally at that scale. Its output enters
+the 0.2\,m refinement (below) through a zero-initialised $1{\times}1$ projection, so a model with the level
+starts as one without it and the map prior loads unchanged. Mode~2 adds this level from the current frame only.
 
 \subsection{BEV network and outputs}
 A BEV U-Net~\citep{ronneberger2015unet} with levels at 0.4/0.8/1.6/3.2\,m (dense $3{\times}3$ residual
@@ -585,8 +592,24 @@ batch 8, AdamW, cosine schedule, EMA of the weights~\citep{polyak1992averaging}.
 \ResMtwoSteps\ steps on 18-frame sequences (three 6-frame chunks of truncated back-propagation). Everything
 runs on one Jetson Thor.
 
+\paragraph{Recipe study.} Before the final models, eight single changes to the Mode-1 recipe are each trained on
+the main run's learning-rate schedule up to a common step and compared with the main run's snapshot at that
+step on held-out \emph{training} clips (the evaluation split is never used to choose): a stretched ground band,
+a wider scale range, heavier weights for rare classes with a per-frame Dice term, a fully trainable encoder, a
+$1.25\times$ input, the 0.2\,m lifting level, the ConvNeXt-S encoder, and the $1.25\times$ input resampled from
+the native 1080p frames instead of the 960-pixel copies used elsewhere (real detail instead of upsampling; for
+storage, the native ground band keeps every fourth labelled frame of a training clip and all frames of
+evaluation clips). Changes that gain are combined into the final Mode-1 recipe, subject to a latency guard: the
+cost of each change is timed against the main recipe on the recorded front camera, interleaved so that other
+load affects both alike, and scales the measured TensorRT latency of the main recipe; while the predicted
+latency exceeds the 100\,ms budget, the kept change with the smallest gain per unit of cost is dropped
+(Table~\ref{tab:m1batch}). Mode~2 is then retrained on the final Mode-1 model with the Mode-2 recipe above. It
+needs 10\,Hz sequences, so it keeps the 960-pixel frames at the Mode-1 input scale. The main tables report the
+final models.
+
 \paragraph{Ablations.} Each ablation changes one factor and trains Mode~1 on the main run's 40k-step learning-rate
-schedule, stopped at a common step; it is compared with the main run's snapshot at that step.
+schedule, stopped at a common step; it is compared with the main run's snapshot at that step. Ablations
+change the first recipe (before the recipe study), so that each isolates one component.
 (i)~\emph{No map prior}: the BEV network starts from random weights instead of Stage~0.
 (ii)~\emph{Rig A only}: training sees one of the two front mounting variants; both are tested.
 (iii)~\emph{No footprint encoding}: the two $\log_2\|\partial u/\partial\cdot\|$ entries of $\gamma$ and the
@@ -632,6 +655,7 @@ the 100\,ms budget, and trajectory error of raw vs.\ corrected odometry under in
 \ResTabAblation
 \ResTabAblGeo
 \ResTabColor
+\ResTabMoneBatch
 
 \begin{figure}[t]
 \centering

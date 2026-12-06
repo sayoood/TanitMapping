@@ -89,11 +89,15 @@ def main():
     # recipe experiments (Mode-1 improvement batch)
     ap.add_argument("--band", choices=["", "stretch"], default="", help="feed the ground band stretched to full rows")
     ap.add_argument("--in-scale", type=float, default=1.0, help="isotropic input scale (real cameras, virtual widths)")
+    ap.add_argument("--source", choices=["", "b1080"], default="",
+                    help="b1080: train on the native-resolution ground band (every 4th GT row of the training clips)")
     ap.add_argument("--scale-range", default="0.6,1.0", help="random real-camera scale range in training")
     ap.add_argument("--virt-widths", default="640,768,896", help="virtual camera widths in training")
     ap.add_argument("--cw-cap", type=float, default=5.0, help="upper clip of the inverse-sqrt-frequency class weights")
     ap.add_argument("--dice-per-frame", action="store_true")
     ap.add_argument("--freeze-stages", type=int, default=2, help="frozen backbone stages (0 = all trainable)")
+    ap.add_argument("--near02", type=float, default=0.0,
+                    help="> 0: lift stride-4 features also to the 0.2 m grid for x < NEAR02 metres")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -102,8 +106,9 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
     cfg = MapperConfig(backbone=args.backbone, anchors=args.anchors, jfe=not args.no_jfe,
-                       freeze_stages=args.freeze_stages)
-    prep = {k: v for k, v in (("band", args.band), ("in_scale", args.in_scale)) if v not in ("", 1.0)}
+                       freeze_stages=args.freeze_stages, near02=args.near02)
+    prep = {k: v for k, v in (("band", args.band), ("in_scale", args.in_scale), ("source", args.source))
+            if v not in ("", 1.0)}
     if prep:
         cfg.extra["prep"] = prep
     run = RunDir(args.run, "train_m1", {"args": vars(args), "model": asdict(cfg)})
@@ -146,19 +151,19 @@ def main():
 
 
     def train_recs():
-        tr, _ = train_val_split(available("train"))
+        tr, _ = train_val_split(available("train", source=args.source))
         return [r for r in tr if r.rig == args.rig_filter] if args.rig_filter else tr
 
     def make_loader():
         recs = train_recs()
-        ds = FrameDataset("train", stride=2, recs=recs)
+        ds = FrameDataset("train", stride=2, recs=recs, source=args.source)
         return recs, ds, DataLoader(ds, batch_size=args.bs, shuffle=True, num_workers=args.workers, pin_memory=True,
                                     drop_last=True, persistent_workers=False, prefetch_factor=4)
 
     recs, ds, dl = make_loader()
     # model selection on held-out TRAIN clips (both rigs); the eval split is only used for reporting
-    _, vrecs = train_val_split(available("train"))
-    vds = FrameDataset("train", recs=vrecs, random_t=False, frames=[30, 90, 150])
+    _, vrecs = train_val_split(available("train", source=args.source))
+    vds = FrameDataset("train", recs=vrecs, random_t=False, frames=[30, 90, 150], source=args.source)
     vdl = DataLoader(vds, batch_size=8, shuffle=False, num_workers=4)
     run.log({"event": "start", "params_M": n_par / 1e6, "train_clips": len(recs), "train_items": len(ds),
              "val_frames": len(vds)})

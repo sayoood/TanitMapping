@@ -10,6 +10,7 @@ sequence, as on a real car.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sys
 import time
@@ -89,6 +90,16 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
     sd = torch.load(args.init, map_location="cpu", weights_only=False)
     cfg = MapperConfig(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in sd["cfg"].items()})
+    # the Mode-1 data preparation carries over (band, input scale).  Mode 2 trains on 10 Hz windows, which only the
+    # 960x540 packs hold (the native-resolution band keeps every 4th row of a training clip), so a native source
+    # is dropped: input scales are defined on the 960-pixel reference and keep their meaning
+    prep = dict((cfg.extra or {}).get("prep") or {})
+    if prep.pop("source", None):
+        cfg.extra = {**{k: v for k, v in cfg.extra.items() if k != "prep"}, **({"prep": prep} if prep else {})}
+    prep = prep or None
+    m1_args = {}                                    # the Mode-1 run's training augmentation ranges
+    if (Path(args.init).parent / "config.json").exists():
+        m1_args = json.loads((Path(args.init).parent / "config.json").read_text()).get("args", {})
     m1 = Mapper(cfg)
     m1.load_state_dict(sd["ema"])
     model = TemporalMapper(m1).to(dev)
@@ -114,7 +125,9 @@ def main():
                          windows_per_clip=8)
     dl = DataLoader(ds, batch_size=args.bs, shuffle=True, num_workers=args.workers, drop_last=True,
                     persistent_workers=True, prefetch_factor=2, collate_fn=None)
-    aug = AugConfig(p_virtual=args.p_virtual)
+    aug = AugConfig(p_virtual=args.p_virtual,
+                    scale_range=tuple(float(v) for v in m1_args.get("scale_range", "0.6,1.0").split(",")),
+                    widths=tuple(int(v) for v in m1_args.get("virt_widths", "640,768,896").split(",")))
     gen = torch.Generator().manual_seed(args.seed + 17 + step)
     run.log({"event": "start", "seqs": len(ds)})
     model.train()
@@ -146,7 +159,7 @@ def main():
                 for t in range(c0, min(Ltot, c0 + Lc)):
                     bt = {k: v[:, t] for k, v in b.items() if torch.is_tensor(v) and v.ndim >= 2 and v.shape[1] == Ltot}
                     g_t = torch.Generator().manual_seed(seq_seed)         # same rig / ISP / mirror for the sequence
-                    x = prepare(bt, dev, train=True, aug=aug, gen=g_t)
+                    x = prepare(bt, dev, train=True, aug=aug, gen=g_t, prep=prep)
                     if mirrored is None:
                         mirrored = x["mirrored"]
                     Tt = torch.where(mirrored.view(-1, 1, 1), M @ T_true[:, t] @ M, T_true[:, t])

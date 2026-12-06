@@ -15,8 +15,13 @@ from ..geometry.virtual import crop_rows, mirror, render_virtual, roi_top, sampl
 # training, evaluation and deployment):
 #   band: "stretch"   feed only the ground band (from the top of the mapped volume to the image bottom), resampled
 #                     to the usual number of rows: more vertical pixels for the far road at the same cost
-#   in_scale: s       isotropic input scale for real cameras (and virtual widths in training)
+#   in_scale: s       isotropic input scale for real cameras (and virtual widths in training), relative to REF_W
+#   source: "b1080"   train and evaluate Mode 1 on the native-resolution ground band (datasets._Clip) instead of
+#                     the 960x540 packs.  Read by the datasets only: prepare() recognises a native source by its
+#                     width and resamples it, so every scale above keeps its meaning (paths that load the 960 packs,
+#                     such as the multi-camera and Mode-2 data, need no change)
 PREP_DEFAULT: dict = {}
+REF_W = 960                    # source width the input scales refer to (the 960x540 packs)
 
 CROP_RATIO_REAL = 1 / 3        # rows / width fed to the network for real cameras (ground band)
 CROP_RATIO_VIRT = 0.375
@@ -71,6 +76,18 @@ def stretch_band(img: torch.Tensor, rig: dict, rows: int):
     return torch.cat(outs)[:, None], stretch_rig(band, rows / hb)
 
 
+def native_to_ref(img: torch.Tensor, rig: dict, in_scale: float):
+    """A native-resolution source (wider than REF_W) resampled, antialiased, to the pixel density REF_W * in_scale
+    from which virtual cameras are rendered (bilinear sampling of a much finer image would alias)."""
+    H, W = img.shape[-2:]
+    Ws = r32(REF_W * in_scale)
+    if Ws >= W:
+        return img, rig
+    Hs = int(round(H * Ws / W))
+    return (F.interpolate(img, size=(Hs, Ws), mode="bilinear", antialias=True, align_corners=False),
+            scale_rig(rig, Ws / W))
+
+
 def attach_ego(batch: dict, img: torch.Tensor) -> torch.Tensor:
     """Append the not-ego-body indicator (batch["ego"], 1 = ego body) as a 4th image channel, so that every
     geometric step of the input preparation (mirror, virtual re-rendering, scaling, band, crop) applies to it
@@ -121,8 +138,9 @@ def prepare(batch: dict, device, train: bool, aug: AugConfig = AugConfig(), gen:
     prep = prep or PREP_DEFAULT
     band = prep.get("band") == "stretch"
     in_scale = float(prep.get("in_scale", 1.0))
-    img = batch["img"].to(device, non_blocking=True).float() / 255.0      # (B, 3, 540, 960)
+    img = batch["img"].to(device, non_blocking=True).float() / 255.0      # (B, 3, 540, 960) or a native band
     img = attach_ego(batch, img)
+    native = img.shape[-1] != REF_W
     codes = batch["codes"].to(device, non_blocking=True)
     rig = src_rig(batch, device)
     B = img.shape[0]
@@ -137,6 +155,8 @@ def prepare(batch: dict, device, train: bool, aug: AugConfig = AugConfig(), gen:
     pix_valid = None
     use_virtual = train and not force_real and float(torch.rand(1, generator=gen)) < aug.p_virtual
     if use_virtual:
+        if native:
+            img, rig = native_to_ref(img, rig, in_scale)
         nv = int(torch.multinomial(torch.tensor(aug.nv_probs, dtype=torch.float), 1, generator=gen)) + 1
         W = aug.widths[int(torch.randint(len(aug.widths), (1,), generator=gen))]
         if in_scale != 1.0:
@@ -156,6 +176,8 @@ def prepare(batch: dict, device, train: bool, aug: AugConfig = AugConfig(), gen:
     else:
         s = float(torch.empty(1).uniform_(*aug.scale_range, generator=gen)) if train else 1.0
         s *= in_scale
+        if native:
+            s *= REF_W / img.shape[-1]
         if s < 0.999 or s > 1.001:
             H, W = img.shape[-2:]
             # width on the 32-px grid of the backbone (feature maps then tile the image exactly) and the same
@@ -225,11 +247,14 @@ def prepare_eval_rig(batch: dict, device, spec: dict | None, prep: dict | None =
     img = attach_ego(batch, batch["img"].to(device, non_blocking=True).float() / 255.0)
     codes = batch["codes"].to(device, non_blocking=True)
     rig = src_rig(batch, device)
+    prep = prep or PREP_DEFAULT
+    native = img.shape[-1] != REF_W
     scale = spec.get("res_scale")
     if scale and spec.get("model") is None:          # resolution-only perturbation of the real camera
-        prep = prep or PREP_DEFAULT
         scale = scale * float(prep.get("in_scale", 1.0))
         H, W = img.shape[-2:]
+        if native:
+            scale *= REF_W / W
         Hs, Ws = int(round(H * scale)), int(round(W * scale))
         img2 = F.interpolate(img, size=(Hs, Ws), mode="bilinear", antialias=scale < 1, align_corners=False)
         if prep.get("band") == "stretch":
@@ -241,6 +266,8 @@ def prepare_eval_rig(batch: dict, device, spec: dict | None, prep: dict | None =
         return {"images": images, "rig": rig2, "pix_valid": None, "frac": frac, "seen": seen, "codes": codes,
                 "virtual": False, "mirrored": torch.zeros(img.shape[0], dtype=torch.bool, device=device),
                 "obs_valid": obs_valid}
+    if native:
+        img, rig = native_to_ref(img, rig, float(prep.get("in_scale", 1.0)))
     virt = fixed_virtual_rig(rig, spec)
     grid, valid = warp_grid(virt, rig, tuple(img.shape[-2:]))
     images, obs_valid = split_ego(render_virtual(img, grid, valid))

@@ -72,6 +72,16 @@ def set_pool_fast(*args, **kw):
     global _set_pool_compiled
     if _set_pool_compiled is None:
         try:
+            # one graph per shape: (lifting level) x (camera count); with the 0.2 m near level and 1-3 virtual
+            # cameras that exceeds dynamo's default of 8 graphs, past which calls would silently run uncompiled
+            import torch._dynamo
+
+            for k in ("recompile_limit", "cache_size_limit"):
+                if hasattr(torch._dynamo.config, k):
+                    setattr(torch._dynamo.config, k, max(getattr(torch._dynamo.config, k), 32))
+        except Exception:  # pragma: no cover
+            pass
+        try:
             _set_pool_compiled = torch.compile(set_pool, dynamic=False)
         except Exception:  # pragma: no cover - compile unavailable
             _set_pool_compiled = set_pool

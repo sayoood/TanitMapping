@@ -54,7 +54,7 @@ python scripts/eval/bench_latency.py --ckpt runs/m1_v1/ckpt_best.pt
 
 The whole chain runs unattended:
 - `scripts/pipeline_after_m1.sh`: Mode 2, all evaluations, latency, paper, videos.
-- Then, side by side:
+- Then, side by side (their trainings take turns: one GPU training at a time, and only with free memory):
   - `scripts/pipeline_color.sh`: the road-surface colour map. Targets come from `scripts/data/build_colormap.py`, training from `scripts/train/train_color.py`, evaluation from `scripts/eval/eval_color.py`.
   - `scripts/pipeline_m1batch.sh`: Mode-1 recipe experiments, each scored on the held-out train clips:
     - ground band stretched to full rows, `--band stretch`
@@ -62,12 +62,18 @@ The whole chain runs unattended:
     - heavier rare classes with per-frame Dice
     - unfrozen backbone stages
     - 1.25x input, `--in-scale`
+    - a 0.2 m lifting level for x < 40 m, `--near02 40`
+    - the DINOv3 ConvNeXt-S encoder, `--backbone dinov3_convnext_small`
+    - 1.25x input from the native 1080p ground band, `--source b1080` (packs from `scripts/data/fetch_frames.py --res 1080`)
 
-    After probes of input scale and post-hoc logit biases, it runs a full run combining the winners.
+    After probes of input scale and post-hoc logit biases, it runs a full run (`m1_v2`) combining the winners.
+    `scripts/eval/choose_m1_combo.py` picks them, and its latency guard keeps the combination within 100 ms.
+- Then `scripts/pipeline_v2.sh`: full evaluation of `m1_v2`, Mode 2 retrained on it (`m2_v2`), its evaluations, latency, paper.
 - Then `scripts/pipeline_ablations.sh`: no map prior; rig-A-only training.
 - Then `scripts/pipeline_ablations2.sh`: no Jacobian Footprint Encoding, `--no-jfe`; metric height hypotheses, `--anchors metric`.
 
 Experiments and ablations stop at a common step of the main run's schedule and are compared with its snapshot there.
+Ablations change the first recipe (`m1_v1`), so each isolates one component.
 
 ## Data and licence
 

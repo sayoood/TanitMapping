@@ -15,8 +15,23 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..data import calib
+from ..data.batch import CROP_RATIO_REAL, REF_W, r32
+from ..geometry.virtual import crop_rows, roi_top
 from ..models.lifter import GeoLifter, set_pool
 from ..models.mapper import Mapper, crop_gt
+
+
+def recorded_rig(clip_id: str, cams: list[str], W: int = REF_W, dev="cuda") -> tuple[dict, int]:
+    """Rig (1, N) of recorded 1920 x 1080 cameras at image width W, cut to the ground band of W/3 rows (the input
+    of a model at in_scale W / 960).  Returns the rig and the band height."""
+    s = W / 1920
+    h_crop = r32(W * CROP_RATIO_REAL)
+    arrs = [calib.cam_arrays(clip_id, c, s) for c in cams]
+    r = {k: torch.stack([torch.as_tensor(a[k]) for a in arrs])[None].to(dev) for k in arrs[0]}
+    r = {k: (v.long() if k == "kind" else v.float()) for k, v in r.items()}
+    top = roi_top(r).clamp(max=round(1080 * s) - h_crop).round()
+    return crop_rows(r, top, h_crop), h_crop
 
 
 class FrozenLift(nn.Module):
@@ -53,13 +68,14 @@ class DeployM1(nn.Module):
         geo = m.geometry(rig, img_hw)
         self.lift8 = FrozenLift(m.lift8, geo["g8"])
         self.lift4 = FrozenLift(m.lift4, geo["g4"])
+        self.lift2 = FrozenLift(m.lift2, geo["g2"]) if "g2" in geo else None
 
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         f = self.m.backbone(images)
         p8, p4 = self.m.neck(f)
         b08 = self.lift8(p8)
         b04 = self.lift4(p4)
-        out = self.m.bev(b04, b08)
+        out = self.m.bev(b04, b08, self.lift2(p4) if self.lift2 is not None else None)
         return crop_gt(out["logits"])
 
 
@@ -89,6 +105,7 @@ class DeployM2(nn.Module):
         geo = m.geometry(rig, img_hw)
         self.lift8 = FrozenLift(m.lift8, geo["g8"])
         self.lift4 = FrozenLift(m.lift4, geo["g4"])
+        self.lift2 = FrozenLift(m.lift2, geo["g2"]) if "g2" in geo else None
         self.g04, self.g08 = GRID04, GRID08
         self.register_buffer("c04", GRID04.centers().view(1, -1, 2))
         self.register_buffer("c08", GRID08.centers().view(1, -1, 2))
@@ -118,7 +135,7 @@ class DeployM2(nn.Module):
         dtv = dt.view(-1, 1, 1, 1)
         S08n = tm.refine08(tm.gru08(S08p, b08, torch.cat([torch.log1p(E08p), dtv.expand_as(E08p)], 1)))
         S04n = tm.gru04(S04p, b04, torch.cat([torch.log1p(E04p), dtv.expand_as(E04p)], 1))
-        out = m.bev(S04n, S08n)
+        out = m.bev(S04n, S08n, self.lift2(p4) if self.lift2 is not None else None)
         return (crop_gt(out["logits"]), S04n, S08n, torch.clamp(E04p * 0.97 + 1.0, max=50.0),
                 torch.clamp(E08p * 0.97 + 1.0, max=50.0), T)
 
