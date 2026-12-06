@@ -99,9 +99,9 @@ def val(model, loader, dev) -> dict:
     cm, cb = ColorAccumulator(dev), ColorAccumulator(dev)
     gate_sum, gate_n = 0.0, 0.0
     for b in loader:
-        x = prepare(b, dev, train=False)
+        x = prepare(b, dev, train=False, prep=(model.cfg.extra or {}).get("prep"))
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            out = model(x["images"], x["rig"], x["pix_valid"])
+            out = model(x["images"], x["rig"], x["pix_valid"], obs_valid=x["obs_valid"])
         seg.add(torch.softmax(upsample_to_fine(crop_gt(out["logits"])), 1), x["codes"])
         tgt, w = color_targets(b, x, dev)
         obs = crop_gt01(out["obs"])
@@ -186,11 +186,11 @@ def main():
             lr = cosine_lr(step, args.steps, args.warmup, args.lr)
             for g in opt.param_groups:
                 g["lr"] = lr * g["lr_mult"]
-            x = prepare(b, dev, train=True, aug=aug, gen=gen)
+            x = prepare(b, dev, train=True, aug=aug, gen=gen, prep=(model.cfg.extra or {}).get("prep"))
             tgt, w = color_targets(b, x, dev)
             images, tgt = photometric_shared(x["images"], tgt, gen)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                out = model(images, x["rig"], x["pix_valid"])
+                out = model(images, x["rig"], x["pix_valid"], obs_valid=x["obs_valid"])
             Ls = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw)
             Lc = color_loss(crop_gt01(out["rgb"]), tgt, w, args.w_grad)
             loss = Ls["loss"] + args.w_color * Lc["total"]

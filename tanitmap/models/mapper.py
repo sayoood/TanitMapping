@@ -118,7 +118,10 @@ class Mapper(nn.Module):
         fn = self.__dict__.get("_bev_fn")
         return fn(b04, b08) if (fn is not None and self.training) else self.bev(b04, b08)
 
-    def forward(self, images: torch.Tensor, rig: dict, pix_valid: torch.Tensor | None = None, geo: dict | None = None):
+    def forward(self, images: torch.Tensor, rig: dict, pix_valid: torch.Tensor | None = None, geo: dict | None = None,
+                obs_valid: torch.Tensor | None = None):
+        """obs_valid (B, N, 1, H, W): pixels that may be copied into the colour map (not the ego body); it only
+        affects the colour observation, never the semantic map."""
         if self.cfg.color and geo is None:
             geo = self.geometry(rig, tuple(images.shape[-2:]))
         b04, b08 = self.lift(images, rig, pix_valid, geo)
@@ -129,7 +132,8 @@ class Mapper(nn.Module):
             out["logits"] = out["logits"] + torch.tensor(lb, device=out["logits"].device,
                                                          dtype=out["logits"].dtype).view(1, -1, 1, 1)
         if self.cfg.color:
-            out["obs"] = observe(images, geo["g01"], pix_valid)
+            ov = pix_valid if obs_valid is None else (obs_valid if pix_valid is None else pix_valid * obs_valid)
+            out["obs"] = observe(images, geo["g01"], ov)
             out["rgb"], out["gate"] = self.color(out["feat04"], out["obs"])
         return out
 

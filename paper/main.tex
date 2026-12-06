@@ -286,10 +286,17 @@ supervised with a Gaussian negative log-likelihood against the true relative pos
 Mode~3 uses only Mode-1 outputs and odometry. It keeps a rolling world canvas (0.2\,m, $1024^2$ cells,
 re-centred by whole-cell shifts so that no resampling error accumulates) of accumulated weighted
 log-probabilities $A_c$ and weights $W_c$. Per frame it (1)~registers the current Mode-1 map to the canvas by
-a coarse-to-fine brute-force $\SE(2)$ search ($\pm0.8$\,m, $\pm0.8^\circ$), maximising the expected class
-agreement, and keeps the result as a running drift correction; (2)~fuses
-$A_c\mathrel{+}=w\log p_c$, $W_c\mathrel{+}=w$ with $w=e^{-x/35\,\mathrm{m}}\cdot(\max_k p_k)^2$; and (3)~reads
-out $p=\softmax(A/W)$ in the ego window.
+a coarse-to-fine brute-force search over lateral offset and yaw ($\pm0.8$\,m, $\pm0.8^\circ$), maximising the
+expected class agreement, and keeps the result as a running drift correction. The shift along the driving
+direction is deliberately not searched. Road maps are dominated by structure parallel to the motion, so that shift
+is unobservable almost everywhere, and a free $\SE(2)$ search turns it into a random walk. On the core clips with
+noisy odometry, the free search raised the trajectory error (ATE) from \ResMthreeAteRaw\ (raw odometry) to
+\ResMthreeAteFree. The lateral--yaw search reaches \ResMthreeAteCor\ and keeps the map-consistency gain of
+registration. (2)~It fuses
+$A_c\mathrel{+}=w\log p_c$, $W_c\mathrel{+}=w$ with $w=e^{-x/35\,\mathrm{m}}\cdot(\max_k p_k)^2$, and (3)~reads
+out $p=\softmax(A/W)$ in the ego window. Driving forward, the current frame is always the nearest view of every
+cell ahead, so causal aggregation mostly adds farther, blurrier views. Its benefits are occlusion filling and noise
+averaging, not resolution.
 
 \subsection{Map prior and semantic imagination}
 \label{sec:prior}
@@ -310,7 +317,8 @@ the viewing rays, and cells no camera sees stay empty.
 
 \paragraph{Head.} For each cell the head receives (i)~the direct evidence: the colour of the cell's ground point in
 every camera, sampled from the network input through each camera's own projection and fused across cameras by
-footprint density as in Prop.~\ref{prop:jfe}, with its validity and best density; and (ii)~the BEV decoder features
+footprint density as in Prop.~\ref{prop:jfe}, with its validity and best density (pixels of the vehicle's own body
+are invalid; the ego mask is part of the rig calibration, like the intrinsics); and (ii)~the BEV decoder features
 at 0.4\,m, upsampled $\times4$. A small convolutional head predicts a copy gate $g$ and a generated colour $c$, and
 outputs $g\,\mathrm{observed}+(1-g)\,c$ with $g=0$ where no camera sees the cell. The gate learns without mask
 supervision where the observed pixel is road surface and where it shows something else. There, and where nothing
@@ -326,7 +334,26 @@ objects therefore disagree with the views that see the road itself and are rejec
 rejected because they occupy a cell only briefly. The inlier share of the final estimate is the target's
 confidence. Two limits remain: a stationary ego provides no parallax, and the ground under a parked car is
 never seen. We therefore restrict the targets to cells whose (automatic) label is a road-surface class, and
-weight them by confidence and by the sharpness of their best view. No mask, segmenter or manual label is used.
+weight them by confidence and by the sharpness of their best view.
+
+Three effects move with the vehicle rather than with the world, so parallax cannot reject them, and density
+weighting would even favour them because they appear in the sharpest, nearest views.
+\emph{Ego body.} The hood is painted into every cell it passes over. A per-clip mask from temporal variance fails
+at night, where reflections move over the hood, and on low-texture asphalt, which is as static as the hood. We
+therefore estimate one outline per camera mounting, from 80 clips: the hood contour is the one image edge that stays
+sharp in the temporal mean image of every clip. It is extracted as the best smooth full-width path, by dynamic
+programming, through the median over clips of the mean images' gradient magnitude, with a second pass for the
+bright top of a reflective hood.
+\emph{Near-field dominance.} The footprint density is capped at its value 6\,m ahead, so the few views from right
+in front of the vehicle, where the ego shadow falls, cannot outweigh the rest of a cell's views.
+\emph{Ego illumination.} At night the headlights light the near road brightly, so each cell takes the brightness of
+its nearest view and the mosaic tiles into one lit patch per frame. Before the robust fit we calibrate each clip
+radiometrically: $\log c = \log a_{\text{cell}} + G(\text{pixel}) + E(\text{frame})$ per channel, with a smooth
+image-space illumination field $G$ (headlight pattern, vignetting) and a per-frame exposure $E$. The model is linear,
+so we fit it by block-coordinate least squares with uniform weights, followed by two robust iterations. A robust
+kernel from the start would reject the illumination difference itself as an outlier. A stationary clip is
+degenerate (every cell is seen through one pixel only) and stays uncorrected.
+No segmenter or manual label is used.
 The colour stage fine-tunes Mode~1 with the colour head added and the semantic loss kept. Photometric
 augmentation is applied identically to the images and the target.
 

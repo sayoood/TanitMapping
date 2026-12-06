@@ -173,12 +173,12 @@ def warp_grid(virt: dict, src: dict, src_hw: tuple[int, int], ground_z: float = 
 
 
 def render_virtual(img: torch.Tensor, grid: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-    """img (B, 3, Hs, Ws) float; grid (B, Nv, H, W, 2) -> (B, Nv, 3, H, W); invalid pixels set to 0."""
+    """img (B, C, Hs, Ws) float; grid (B, Nv, H, W, 2) -> (B, Nv, C, H, W); invalid pixels set to 0."""
     B, Nv, H, W, _ = grid.shape
     src = img[:, None].expand(B, Nv, *img.shape[1:]).reshape(B * Nv, *img.shape[1:])
     out = F.grid_sample(src, grid.reshape(B * Nv, H, W, 2).to(img.dtype), mode="bilinear", padding_mode="zeros",
                         align_corners=False)
-    out = out.view(B, Nv, 3, H, W) * valid[:, :, None].to(out.dtype)
+    out = out.view(B, Nv, img.shape[1], H, W) * valid[:, :, None].to(out.dtype)
     return out
 
 

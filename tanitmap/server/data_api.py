@@ -153,28 +153,12 @@ def per_frame_iou(src_id: str, sha12: str) -> dict:
 
 # ---------------------------------------------------------------------- real map (ortho) renders
 def ego_mask(sha12: str) -> np.ndarray:
-    """Automatic ego-body (hood) mask, rig-agnostic: pixels whose intensity barely changes over the clip and that
-    connect to the bottom image border.  (H, W) bool, True = ego body.  Cached per clip."""
-    cp = CACHE / "egomask" / f"{sha12}.png"
-    if cp.exists():
-        return cv2.imread(str(cp), cv2.IMREAD_GRAYSCALE) > 127
+    """Ego-body (hood) mask of the front camera: the rig outline estimated over many clips plus the clip's own
+    static region just above it (tanitmap/data/egomask.py).  (H, W) bool, True = ego body.  Cached per clip."""
+    from ..data import egomask
+
     J = jpk(sha12)
-    n = len(J)
-    idx = np.linspace(0, n - 1, min(n, 40)).round().astype(int)
-    stack = np.stack([cv2.resize(cv2.cvtColor(J.decode(int(i)), cv2.COLOR_RGB2GRAY), (240, 135),
-                                 interpolation=cv2.INTER_AREA).astype(np.float32) for i in idx])
-    std = stack.std(0)
-    low = (std < 7.0).astype(np.uint8)
-    low[: int(135 * 0.55)] = 0                                         # the ego body is in the lower image part
-    nlab, lab = cv2.connectedComponents(low)
-    keep = set(np.unique(lab[-1][lab[-1] > 0]).tolist())               # components touching the bottom border
-    m = np.isin(lab, list(keep)).astype(np.uint8)
-    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-    m = cv2.dilate(m, np.ones((3, 3), np.uint8))
-    m = cv2.resize(m * 255, (J.header["width"], J.header["height"]), interpolation=cv2.INTER_LINEAR)
-    cp.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(cp), m)
-    return m > 127
+    return egomask.ego_mask(rec(sha12), (J.header["height"], J.header["width"]), list(clip_table().values()))
 
 
 def _src_rig(sha12: str, dev="cuda") -> dict:

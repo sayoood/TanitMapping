@@ -168,6 +168,18 @@ def main():
     else:
         L.append(macro("ResTabMain", pending("tab:main", "Main results (Mode 1 / 2 / 3).")))
         L.append(macro("ResTabRange", pending("tab:range", "IoU by range band.")))
+    # Mode-3 trajectory error (ATE, m): raw odometry, the original free SE(2) search (banked before the switch to
+    # lateral + yaw registration, docs/REVIEW.md round 3) and the current registration
+    ate = {"raw": None, "cor": None, "free": None}
+    if core:
+        e3 = v["modes"].get("m3", {}).get("ego_motion", {})
+        ate["raw"], ate["cor"] = e3.get("ate_raw_mean"), e3.get("ate_cor_mean")
+    for p in sorted((EVAL / "core").glob("*/results_freese2.json")):
+        fr = json.loads(p.read_text())
+        fv = fr["variants"].get("nominal") or next(iter(fr["variants"].values()))
+        ate["free"] = fv["modes"].get("m3", {}).get("ego_motion", {}).get("ate_cor_mean")
+    for k, n in (("raw", "Raw"), ("cor", "Cor"), ("free", "Free")):
+        L.append(macro(f"ResMthreeAte{n}", "--" if ate[k] is None else f"{ate[k]:.1f}\\,m"))
     L.append(macro("ResMoneMIoU", mi["m1"] + ("\\%" if mi["m1"] != "--" else "")))
     L.append(macro("ResMtwoMIoU", mi["m2"] + ("\\%" if mi["m2"] != "--" else "")))
     L.append(macro("ResMthreeMIoU", mi["m3"] + ("\\%" if mi["m3"] != "--" else "")))

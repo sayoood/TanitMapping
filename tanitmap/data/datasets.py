@@ -94,6 +94,7 @@ class ColorFrameDataset(FrameDataset):
         recs = recs if recs is not None else available(split)
         super().__init__(split, stride, [r for r in recs if has_colormap(r.sha12)], random_t, frames)
         self._mosaics: dict = {}
+        self._ego: dict = {}
 
     def __getitem__(self, i):
         from .colormap import ColorMosaic, target_weight
@@ -107,7 +108,16 @@ class ColorFrameDataset(FrameDataset):
         rgb, conf, dmax = mo.window(s["pose"].numpy())
         s["rgb_t"] = torch.from_numpy(rgb).permute(2, 0, 1).contiguous()
         s["rgb_w"] = torch.from_numpy(target_weight(conf, dmax, s["codes"].numpy()))
+        s["ego"] = torch.from_numpy(self.ego(s["clip"], tuple(s["img"].shape[-2:])))
         return s
+
+    def ego(self, ci: int, size: tuple[int, int]) -> np.ndarray:
+        """(H, W) uint8 ego-body mask of the clip's front camera (tanitmap/data/egomask.py), cached per worker."""
+        from .egomask import ego_mask
+        sha = self.recs[ci].sha12
+        if sha not in self._ego:
+            self._ego[sha] = ego_mask(self.recs[ci], size).astype(np.uint8)
+        return self._ego[sha]
 
 
 def train_val_split(recs: list[corpus.ClipRecord], val_mod: int = 50):

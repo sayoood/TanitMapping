@@ -6,8 +6,15 @@
 Every front-camera frame is projected onto its local ground plane (z = 0 of the rig frame at that time) and
 gathered in a world-frame raster at 0.1 m (planar SE(2) poses).  The colour of a cell is a robust M-estimate over
 all its observations: iteratively re-weighted least squares with a Cauchy kernel on the RGB residual. Each
-observation is weighted by its squared ground-footprint density (pixels per cell), so the sharpest views dominate,
-and pixels of the ego body are excluded.
+observation is weighted by its squared ground-footprint density (pixels per cell), so the sharpest views dominate.
+That density is capped at its value for ground --cap-m metres straight ahead: nearer views count equally, so the
+few views from right in front of the vehicle cannot outweigh the rest. Those views are where the ego shadow and
+any ego-body remnant appear. Pixels of the ego body are excluded with the rig ego mask
+(tanitmap/data/egomask.py).
+Before the robust fit, the clip is radiometrically self-calibrated (photometric_align): log colour = log albedo +
+G(image position) + E(frame).  G is a smooth illumination field (the headlight pattern at night, vignetting) and
+E the exposure.  Without it, every cell takes the brightness of its nearest view, and night mosaics tile into
+headlight-lit patches, one per frame.
   * Anything above the road plane (vehicles, people, poles) projects onto different ground cells from different
     viewpoints, so it disagrees with the views that see the road itself and is down-weighted.
   * Moving objects occupy a cell in only a few frames and are rejected the same way.
@@ -45,7 +52,7 @@ from tanitmap.server.data_api import ego_mask  # noqa: E402
 
 RES = 0.1
 X_MAX, Y_HALF = 100.0, 30.0
-VERSION = "cm1"
+VERSION = "cm2"          # cm2: rig ego masks, density cap
 
 
 def georef(T2: np.ndarray) -> dict:
@@ -66,9 +73,96 @@ def georef(T2: np.ndarray) -> dict:
             "W": int(math.ceil((u.max() + 1.0 - u0) / RES)), "H": int(math.ceil((v.max() + 1.0 - v0) / RES))}
 
 
+NBU, NBV = 96, 54          # image-space bins (10 px at 960 x 540) of the illumination field
+
+
+@torch.no_grad()
+def photometric_align(col, idx, binv, frv, NC: int, NF: int, dev, iters: int = 8, robust_iters: int = 2,
+                      sigma: float = 0.3, sub: int = 4) -> dict:
+    """Radiometric self-calibration of one clip, applied in place to col (M, 3) uint8.
+
+    log colour = log albedo(cell) + G(image bin) + E(frame) + noise, per RGB channel.
+    G is a smooth image-space illumination field: the headlight pattern at night, vignetting.  E is the per-frame
+    exposure.  The model is linear, so it is fitted by least squares with block-coordinate descent (albedo, then G
+    and E), starting from G = E = 0 and with every observation weighted equally.  Two points matter:
+    - Density weights would make each cell's albedo its nearest view, coupling albedo and G and stalling the
+      descent.  They belong to the final mosaic, not to the illumination model.
+    - A robust kernel from the start would treat the illumination difference between a near and a far view itself
+      as an outlier.  So the last robust_iters iterations only are robust (Cauchy on the log-RGB residual).
+    G is smoothed by a normalised 3x3 convolution over bins.  G and E are gauged to zero mean over the
+    observations, so the mosaic keeps the clip's average brightness.  A clip that stands still sees every cell
+    through one image bin only; it is degenerate and stays at G = E = 0.  Estimation uses every sub-th observation
+    (thousands per bin remain); the result is applied to all.  Returns summary statistics, with the residual RMS
+    per iteration."""
+    M = idx.numel()
+    CH = 1 << 23
+    NB = NBU * NBV
+    G = torch.zeros(NB, 3, device=dev)
+    E = torch.zeros(NF, 3, device=dev)
+    a = torch.zeros(NC, 3, device=dev)
+    k = torch.tensor([1.0, 2.0, 1.0], device=dev)
+    k = ((k[:, None] * k[None]) / 16).view(1, 1, 3, 3)
+
+    def parts(step=sub):
+        for s0 in range(0, M, CH):
+            sl = slice(s0, min(M, s0 + CH), step)
+            yield sl, idx[sl].long(), binv[sl].long(), frv[sl].long()
+
+    def logc(sl):
+        return torch.log((col[sl].float() + 1) / 256)
+
+    def weight(r, robust):
+        return 1 / (1 + (r.norm(dim=1) / sigma) ** 2) if robust else torch.ones_like(r[:, 0])
+
+    rms = []
+    dg = de = None
+    for it in range(iters):
+        robust = it >= iters - robust_iters
+        na = torch.zeros(NC, 3, device=dev)
+        da = torch.zeros(NC, device=dev)
+        for sl, ii, bb, ff in parts():
+            q = logc(sl) - G[bb] - E[ff]
+            w = weight(q - a[ii], robust)
+            na.index_add_(0, ii, q * w[:, None])
+            da.index_add_(0, ii, w)
+        a = na / da.clamp_min(1e-20)[:, None]
+        del na, da
+        ng = torch.zeros(NB, 3, device=dev)
+        dg = torch.zeros(NB, device=dev)
+        ne = torch.zeros(NF, 3, device=dev)
+        de = torch.zeros(NF, device=dev)
+        se = sn = 0.0
+        for sl, ii, bb, ff in parts():
+            L = logc(sl) - a[ii]
+            r = L - G[bb] - E[ff]
+            w = weight(r, robust)
+            se += float((r.square().sum(1) * w).sum())
+            sn += float(w.sum())
+            ng.index_add_(0, bb, (L - E[ff]) * w[:, None])
+            dg.index_add_(0, bb, w)
+            ne.index_add_(0, ff, (L - G[bb]) * w[:, None])
+            de.index_add_(0, ff, w)
+        rms.append(round((se / max(sn, 1e-9) / 3) ** 0.5, 4))
+        lam_g = 1e-3 * float(dg.sum()) / NB
+        lam_e = 1e-3 * float(de.sum()) / NF
+        num = F.conv2d(F.pad(ng.T.reshape(3, 1, NBV, NBU), (1, 1, 1, 1), mode="replicate"), k)
+        den = F.conv2d(F.pad(dg.view(1, 1, NBV, NBU), (1, 1, 1, 1), mode="replicate"), k)
+        G = (num / (den + lam_g)).reshape(3, NB).T.contiguous()
+        E = ne / (de + lam_e)[:, None]
+        G = G - (G * dg[:, None]).sum(0) / dg.sum().clamp_min(1e-20)
+        E = E - (E * de[:, None]).sum(0) / de.sum().clamp_min(1e-20)
+    for sl, ii, bb, ff in parts(1):
+        col[sl] = (torch.exp(logc(sl) - G[bb] - E[ff]) * 256 - 1).clamp(0, 255).round().byte()
+    gm, em = G.mean(1), E.mean(1)
+    sg, se_ = dg > 0.01 * dg.max(), de > 0.01 * de.max()
+    return {"gain_field": [round(float(gm[sg].min().exp()), 3), round(float(gm[sg].max().exp()), 3)],
+            "exposure": [round(float(em[se_].min().exp()), 3), round(float(em[se_].max().exp()), 3)],
+            "photo_rms": rms, "_G": G}
+
+
 @torch.no_grad()
 def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: bool, pool: ThreadPoolExecutor,
-          stride: int = 1) -> dict:
+          stride: int = 1, cap_m: float = 6.0, photo: bool = True) -> dict:
     tg0 = time.time()
     J = JpkReader(rec.frames_path())
     G = JpkReader(GTPACK / f"{rec.sha12}.gtk")
@@ -83,6 +177,11 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
     rig = {k: (torch.as_tensor(v).to(dev).long()[None, None] if k == "kind" else
                torch.as_tensor(v, dtype=torch.float32).to(dev)[None, None]) for k, v in cam.items()}
     hood = torch.from_numpy(ego_mask(rec.sha12)).to(dev).float()[None, None]
+    pc = torch.tensor([[[cap_m, 0.0, 0.0]]], device=dev)
+    u0c, _, _, _ = project(rig, pc)
+    uxc, _, _, _ = project(rig, pc + pc.new_tensor([RES, 0, 0]))
+    uyc, _, _, _ = project(rig, pc + pc.new_tensor([0, RES, 0]))
+    ld_cap = float(torch.log2((uxc - u0c).norm(dim=-1) * (uyc - u0c).norm(dim=-1)).view(-1)[0])
     ct, st = math.cos(g["theta"]), math.sin(g["theta"])
     corners = np.array([[0, -Y_HALF, 1], [0, Y_HALF, 1], [X_MAX, -Y_HALF, 1], [X_MAX, Y_HALF, 1]], np.float64)
 
@@ -90,6 +189,7 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
     nobs = torch.zeros(NC, device=dev)
     dmax = torch.zeros(NC, device=dev)
     idx_l, col_l, ld_l = [], [], []            # per observation: cell (int32), colour (uint8), log2 density (fp16)
+    bin_l, fr_l = [], []                       # image bin and frame (int16) for the radiometric calibration
     futs = {t: pool.submit(J.decode, t) for t in range(0, min(n, 8 * stride), stride)}
     for t in range(0, n, stride):
         img_np = futs.pop(t).result()
@@ -131,13 +231,27 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
         idx_l.append(i_f.int())
         col_l.append((col[:, ok].T * 255).round().byte())
         ld_l.append(torch.log2(d_f).half())
+        uvf = uv.reshape(-1, 2)[ok]
+        bu = (uvf[:, 0] / Wi * NBU).long().clamp(0, NBU - 1)
+        bv = (uvf[:, 1] / Hi * NBV).long().clamp(0, NBV - 1)
+        bin_l.append((bv * NBU + bu).short())
+        fr_l.append(torch.full_like(bu, t // stride).short())
     torch.cuda.synchronize()
     t_gather = time.time() - tg0
     idx = torch.cat(idx_l)
     col = torch.cat(col_l)
     ld = torch.cat(ld_l)
-    del idx_l, col_l, ld_l
+    binv, frv = torch.cat(bin_l), torch.cat(fr_l)
+    del idx_l, col_l, ld_l, bin_l, fr_l
     M = idx.numel()
+    naive_raw = None
+    photo_stats = {}
+    if photo:
+        if debug:
+            naive_raw = col.clone()
+        photo_stats = photometric_align(col, idx, binv, frv, NC, (n + stride - 1) // stride, dev)
+    del binv, frv
+    t_photo = time.time() - tg0 - t_gather
     CH = 1 << 23
 
     def chunks():
@@ -154,13 +268,24 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
             ws.index_add_(0, ii, w)
         return acc / ws.clamp_min(1e-20)[:, None]
 
-    def b(sl, p=1.0):                                         # density^(2p)
-        return torch.exp2(2 * p * ld[sl].float())
+    def b(sl, p=1.0):                                         # min(density, density at cap_m)^(2p)
+        return torch.exp2(2 * p * ld[sl].float().clamp(max=ld_cap))
 
     def resid(sl, ii, est):
         return (col[sl].float() / 255 - est[ii]).norm(dim=1)
 
-    naive = wmean(lambda sl, ii: b(sl)) if debug else None
+    naive = None
+    if debug:                                                 # classic orthomosaic of the uncorrected colours
+        col_c = col
+        if naive_raw is not None:
+            col = naive_raw
+        naive = wmean(lambda sl, ii: b(sl))
+        col = col_c
+        del naive_raw, col_c
+        if "_G" in photo_stats:
+            gimg = (torch.exp(photo_stats["_G"]).view(NBV, NBU, 3) * 128).clamp(0, 255).byte().cpu().numpy()
+            cv2.imwrite(str(COLORMAP / f"{rec.sha12}.gain.png"),
+                        cv2.resize(gimg[:, :, ::-1], (NBU * 10, NBV * 10), interpolation=cv2.INTER_NEAREST))
     est = wmean(lambda sl, ii: b(sl, 2.0))                    # start from (nearly) the sharpest view of each cell
     for _ in range(iters):
         prev = est
@@ -176,7 +301,7 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
     conf = ((inl - 0.35) / 0.45).clamp(0, 1) * (nobs / 4).clamp(max=1)
 
     torch.cuda.synchronize()
-    t_irls = time.time() - tg0 - t_gather
+    t_irls = time.time() - tg0 - t_gather - t_photo
     # crop to the observed cells and write
     occ = (nobs > 0).view(Hm, Wm)
     rows, cols = occ.any(1).nonzero().view(-1), occ.any(0).nonzero().view(-1)
@@ -194,10 +319,11 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
         nv = (crop(naive).clamp(0, 1) * 255).round().byte().cpu().numpy()
         cv2.imwrite(str(COLORMAP / f"{rec.sha12}.naive.jpg"), nv[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
     geo = {"theta": g["theta"], "u0": g["u0"] + ca * RES, "v0": g["v0"] + ra * RES, "res": RES,
-           "H": rb - ra, "W": cb - ca, "version": VERSION, "sigma": sigma, "iters": iters, "frames": n,
+           "H": rb - ra, "W": cb - ca, "version": VERSION, "sigma": sigma, "iters": iters, "frames": n, "cap_m": cap_m,
            "observations": int(idx.numel()), "seen_cells": int(occ.sum()),
            "conf_mean_seen": float(conf.view(Hm, Wm)[occ].mean()),
-           "t_gather_s": round(t_gather, 1), "t_irls_s": round(t_irls, 1)}
+           "t_gather_s": round(t_gather, 1), "t_photo_s": round(t_photo, 1), "t_irls_s": round(t_irls, 1),
+           "photo": photo, **{k: v for k, v in photo_stats.items() if not k.startswith("_")}}
     (COLORMAP / f"{rec.sha12}.json").write_text(json.dumps(geo))
     return geo
 
@@ -217,6 +343,8 @@ def main():
     ap.add_argument("--sigma", type=float, default=0.08)
     ap.add_argument("--iters", type=int, default=3)
     ap.add_argument("--debug", action="store_true")
+    ap.add_argument("--cap-m", type=float, default=6.0, help="density cap: ground this far straight ahead")
+    ap.add_argument("--no-photo", action="store_true", help="skip the radiometric self-calibration")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--frame-stride", type=int, default=2, help="observation frames (10 Hz grid): 2 = 5 Hz")
     ap.add_argument("--min-avail-gb", type=float, default=10.0,
@@ -238,7 +366,8 @@ def main():
     t0 = time.time()
     done = 0
     for i, r in enumerate(recs):
-        if not a.force and (COLORMAP / f"{r.sha12}.json").exists():
+        jp = COLORMAP / f"{r.sha12}.json"
+        if not a.force and jp.exists() and json.loads(jp.read_text()).get("version") == VERSION:
             continue
         waited = 0
         while mem_available_gb() < a.min_avail_gb:
@@ -248,9 +377,9 @@ def main():
             waited += 1
         t1 = time.time()
         try:
-            geo = build(r, "cuda", a.sigma, a.iters, a.debug, pool, a.frame_stride)
+            geo = build(r, "cuda", a.sigma, a.iters, a.debug, pool, a.frame_stride, a.cap_m, not a.no_photo)
             msg = {"i": i, "n": len(recs), "sha12": r.sha12, "s": round(time.time() - t1, 1),
-                   **{k: geo.get(k) for k in ("H", "W", "observations", "conf_mean_seen", "t_gather_s", "t_irls_s", "skipped") if k in geo}}
+                   **{k: geo.get(k) for k in ("H", "W", "observations", "conf_mean_seen", "t_gather_s", "t_photo_s", "t_irls_s", "gain_field", "exposure", "photo_rms", "skipped") if k in geo}}
         except Exception as e:  # keep going; the clip is retried on the next run
             msg = {"i": i, "sha12": r.sha12, "error": repr(e)[:300]}
         done += 1

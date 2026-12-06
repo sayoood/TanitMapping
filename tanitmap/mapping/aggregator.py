@@ -3,9 +3,14 @@
 Rolling world canvas (0.2 m cells, 1024 x 1024 = 204.8 m square) re-centred by whole-cell shifts, so no
 resampling error accumulates.  Per frame t:
 
-  1. register   refine the odometry pose against the canvas: brute-force SE(2) search on 1 m class-probability
-                maps (correlation of the map classes), coarse then fine; the correction is kept as a running
-                offset (drift correction against the map built so far)
+  1. register   refine the odometry pose against the canvas: brute-force search over lateral offset and yaw on
+                1 m class-probability maps (correlation of the map classes), coarse then fine; the correction is
+                kept as a running offset (drift correction against the map built so far).  The shift along the
+                driving direction is not searched: road maps are dominated by structure parallel to the motion
+                (lane lines, edges), so that shift is unobservable almost everywhere, and a free search turns it
+                into a random walk.  With noisy odometry the free SE(2) search made the trajectory worse than
+                raw odometry; lateral + yaw makes it better and keeps the map-consistency gain (docs/REVIEW.md,
+                round 3).
   2. fuse       weighted log-linear pooling (normalised geometric mean, i.e. a tempered product of experts):
                     A_c += w * log p_c,   W += w,   map = softmax(A / W)
                 w = reliability(range) * confidence^2, reliability = exp(-x / 35 m): a cell is dominated by its
@@ -18,6 +23,7 @@ log-likelihoods (independent-evidence Bayes) would become over-confident within 
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 
 import torch
@@ -41,6 +47,13 @@ class AggConfig:
     steps: int = 5
     min_overlap_w: float = 50.0
     eps: float = 1e-4
+    # registration options (reg_lon=True with the others at 0 is the original free SE(2) search)
+    reg_lag: int = 0            # register against a canvas holding only frames at least this many frames old
+    reg_prior: float = 0.0      # Gaussian prior on the correction: score - prior * |delta / sigma|^2
+    reg_sig_t: float = 0.3      # metres
+    reg_sig_r: float = 0.5      # degrees
+    reg_margin: float = 0.0     # accept a correction only if it beats the odometry pose by this score margin
+    reg_lon: bool = False       # also search along the driving direction (unobservable on most roads)
 
 
 class WorldAggregator:
@@ -54,6 +67,9 @@ class WorldAggregator:
         x = WIN.centers(device, torch.float32)
         self.win_xy = x                                            # (500, 300, 2) rig xy
         self.rel = torch.exp(-x[..., 0] / cfg.range_tau)           # (500, 300)
+        if cfg.reg_lag > 0:                                        # lagged registration canvas
+            self.Ar, self.Wr = torch.zeros_like(self.A), torch.zeros_like(self.W)
+            self.queue: deque = deque()
 
     # ------------------------------------------------------------------ canvas coordinates
     def _ensure(self, T_world_rig: torch.Tensor, margin: float = 8.0):
@@ -77,6 +93,9 @@ class WorldAggregator:
             shift = ((new_origin - self.origin) / r).round().long()            # cells
             self.A = _shift(self.A, -int(shift[1]), -int(shift[0]))
             self.W = _shift(self.W, -int(shift[1]), -int(shift[0]))
+            if self.cfg.reg_lag > 0:
+                self.Ar = _shift(self.Ar, -int(shift[1]), -int(shift[0]))
+                self.Wr = _shift(self.Wr, -int(shift[1]), -int(shift[0]))
             self.origin = self.origin + shift.double() * r
 
     def _canvas_grid(self, T_world_rig: torch.Tensor, xy_rig: torch.Tensor) -> torch.Tensor:
@@ -101,6 +120,9 @@ class WorldAggregator:
     @torch.no_grad()
     def _register(self, prob: torch.Tensor, w: torch.Tensor, T: torch.Tensor) -> torch.Tensor:
         cfg = self.cfg
+        A_c, W_c = (self.Ar, self.Wr) if cfg.reg_lag > 0 else (self.A, self.W)
+        acc = torch.zeros(3, device=self.dev, dtype=torch.float64)    # accumulated (dx, dy, dr) of `best`
+        s_id = None
         k = int(round(cfg.reg_res / WIN.res))
         p = F.avg_pool2d(prob[None, 1:], k)[0]                        # map classes only
         ww = F.avg_pool2d(w[None, None], k)[0, 0]
@@ -111,7 +133,7 @@ class WorldAggregator:
             n = cfg.steps
             ts = torch.linspace(-span_t, span_t, n, device=self.dev)
             rs = torch.linspace(-span_r, span_r, n, device=self.dev)
-            DX, DY, DR = torch.meshgrid(ts, ts, rs, indexing="ij")
+            DX, DY, DR = torch.meshgrid(ts if cfg.reg_lon else ts[n // 2:n // 2 + 1], ts, rs, indexing="ij")
             DX, DY, DR = DX.reshape(-1), DY.reshape(-1), DR.reshape(-1)
             c, s = torch.cos(DR), torch.sin(DR)
             # candidate world poses: T' = T @ delta (delta in the rig frame)
@@ -125,17 +147,27 @@ class WorldAggregator:
             o = self.origin.float()
             S_, r = cfg.size, cfg.res
             g = torch.stack([(wpts[..., 0] - o[0]) / (S_ * r) * 2 - 1, (wpts[..., 1] - o[1]) / (S_ * r) * 2 - 1], -1)
-            A = F.grid_sample(self.A[None, 1:].expand(len(DX), -1, -1, -1), g, align_corners=False)
-            Wc = F.grid_sample(self.W[None].expand(len(DX), -1, -1, -1), g, align_corners=False)
-            q = torch.softmax(torch.cat([F.grid_sample(self.A[None, :1].expand(len(DX), -1, -1, -1), g,
+            A = F.grid_sample(A_c[None, 1:].expand(len(DX), -1, -1, -1), g, align_corners=False)
+            Wc = F.grid_sample(W_c[None].expand(len(DX), -1, -1, -1), g, align_corners=False)
+            q = torch.softmax(torch.cat([F.grid_sample(A_c[None, :1].expand(len(DX), -1, -1, -1), g,
                                                         align_corners=False), A], 1) / Wc.clamp_min(cfg.eps), 1)[:, 1:]
             m = (Wc[:, 0] > 0.5).float() * ww[None]
             if float(m[len(DX) // 2].sum()) < cfg.min_overlap_w:      # identity candidate (odd grid)
                 return torch.eye(3, device=self.dev, dtype=torch.float64)
             score = ((q * p[None]).sum(1) * m).sum((1, 2)) / m.sum((1, 2)).clamp_min(1e-6)
+            tot = acc[None] + torch.stack([DX, DY, DR], 1).double()
+            if cfg.reg_prior > 0:
+                score = score.double() - cfg.reg_prior * ((tot[:, 0] / cfg.reg_sig_t) ** 2 + (tot[:, 1] / cfg.reg_sig_t) ** 2
+                                                          + (tot[:, 2] / math.radians(cfg.reg_sig_r)) ** 2)
+            if level == 0:
+                s_id = float(score[len(DX) // 2])
             i = int(score.argmax())
+            s_best = float(score[i])
             best = best @ Td[i]
+            acc = tot[i]
             span_t, span_r = span_t / (n - 1) * 1.5, span_r / (n - 1) * 1.5
+        if cfg.reg_margin > 0 and s_best - s_id < cfg.reg_margin:
+            return torch.eye(3, device=self.dev, dtype=torch.float64)
         return best
 
     # ------------------------------------------------------------------ main entry
@@ -149,10 +181,21 @@ class WorldAggregator:
         self._ensure(T)
         conf = prob.max(0).values
         w = self.rel * conf ** cfg.conf_pow
-        if cfg.register and float(self.W.sum()) > 0:
+        if cfg.register and float((self.Wr if cfg.reg_lag > 0 else self.W).sum()) > 0:
             d = self._register(prob, w, T)
             T = T @ d
             self.corr = T @ torch.linalg.inv(T_world_rig_odo.double())
+        self._splat(self.A, self.W, prob, w, T)
+        if cfg.reg_lag > 0:
+            self.queue.append((prob, w, T))
+            if len(self.queue) > cfg.reg_lag:
+                self._splat(self.Ar, self.Wr, *self.queue.popleft())
+        fused, W = self.readout(T)
+        return fused, W, T
+
+    def _splat(self, A_c: torch.Tensor, W_c: torch.Tensor, prob: torch.Tensor, w: torch.Tensor, T: torch.Tensor):
+        """Add one frame (window probabilities, weights, world pose) to the canvas (A_c, W_c), in place."""
+        cfg = self.cfg
         g = self._canvas_grid(T, self.win_xy)                          # (500, 300, 2) where window cells land
         # splat by inverse sampling: canvas cells inside the window footprint read the window raster
         S, r = cfg.size, cfg.res
@@ -172,10 +215,8 @@ class WorldAggregator:
         ws = F.grid_sample(w[None, None], wg, mode="bilinear", align_corners=False)[0]
         inside = ((wg.abs() <= 1).all(-1)).float()
         ws = ws * inside
-        self.A[:, y0:y1, x0:x1] += lp * ws
-        self.W[:, y0:y1, x0:x1] += ws
-        fused, W = self.readout(T)
-        return fused, W, T
+        A_c[:, y0:y1, x0:x1] += lp * ws
+        W_c[:, y0:y1, x0:x1] += ws
 
 
 def _shift(x: torch.Tensor, dy: int, dx: int) -> torch.Tensor:

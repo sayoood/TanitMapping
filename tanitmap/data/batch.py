@@ -71,6 +71,23 @@ def stretch_band(img: torch.Tensor, rig: dict, rows: int):
     return torch.cat(outs)[:, None], stretch_rig(band, rows / hb)
 
 
+def attach_ego(batch: dict, img: torch.Tensor) -> torch.Tensor:
+    """Append the not-ego-body indicator (batch["ego"], 1 = ego body) as a 4th image channel, so that every
+    geometric step of the input preparation (mirror, virtual re-rendering, scaling, band, crop) applies to it
+    exactly as to the image.  No-op without batch["ego"] (only the colour track loads it)."""
+    if "ego" not in batch:
+        return img
+    e = batch["ego"].to(img.device, non_blocking=True).float()
+    return torch.cat([img, 1 - e.unsqueeze(-3)], -3)
+
+
+def split_ego(images: torch.Tensor):
+    """(B, N, C, H, W) -> images (B, N, 3, H, W) and obs_valid (B, N, 1, H, W), or None when C == 3."""
+    if images.shape[2] == 3:
+        return images, None
+    return images[:, :, :3].contiguous(), images[:, :, 3:4].contiguous()
+
+
 def photometric(x: torch.Tensor, gen=None) -> torch.Tensor:
     """x (B, N, 3, H, W) in [0, 1]; independent jitter per camera (different ISPs)."""
     B, N = x.shape[:2]
@@ -105,6 +122,7 @@ def prepare(batch: dict, device, train: bool, aug: AugConfig = AugConfig(), gen:
     band = prep.get("band") == "stretch"
     in_scale = float(prep.get("in_scale", 1.0))
     img = batch["img"].to(device, non_blocking=True).float() / 255.0      # (B, 3, 540, 960)
+    img = attach_ego(batch, img)
     codes = batch["codes"].to(device, non_blocking=True)
     rig = src_rig(batch, device)
     B = img.shape[0]
@@ -150,19 +168,20 @@ def prepare(batch: dict, device, train: bool, aug: AugConfig = AugConfig(), gen:
             images, rig = stretch_band(img, rig, r32(img.shape[-1] * CROP_RATIO_REAL))
         else:
             images, rig = crop_real(img, rig)
+    images, obs_valid = split_ego(images)
     if train and aug.photometric:
         images = photometric(images, gen)
     frac, seen = codes_to_targets(codes, 2)
     return {"images": images, "rig": rig, "pix_valid": pix_valid, "frac": frac, "seen": seen, "codes": codes,
-            "virtual": use_virtual, "mirrored": m}
+            "virtual": use_virtual, "mirrored": m, "obs_valid": obs_valid}
 
 
 def prepare_multicam(batch: dict, device, prep: dict | None = None) -> dict:
     """Real multi-camera batch (MultiCamFrameDataset): img (B, N, 3, H, W) uint8 -> per-camera ground-band crops."""
     prep = prep or PREP_DEFAULT
-    img = batch["img"].to(device, non_blocking=True).float() / 255.0
+    img = attach_ego(batch, batch["img"].to(device, non_blocking=True).float() / 255.0)
     codes = batch["codes"].to(device, non_blocking=True)
-    B, N, _, H, W = img.shape
+    B, N, C, H, W = img.shape
     r = {k[4:]: v.to(device) for k, v in batch.items() if k.startswith("cam_")}
     rig = {k: (v.long() if k == "kind" else v.float()) for k, v in r.items()}           # (B, N, ...)
     in_scale = float(prep.get("in_scale", 1.0))
@@ -170,24 +189,27 @@ def prepare_multicam(batch: dict, device, prep: dict | None = None) -> dict:
         Ws = r32(W * in_scale)
         Hs = int(round(H * Ws / W))
         img = F.interpolate(img.flatten(0, 1), size=(Hs, Ws), mode="bilinear", antialias=in_scale < 1,
-                            align_corners=False).view(B, N, 3, Hs, Ws)
+                            align_corners=False).view(B, N, C, Hs, Ws)
         rig = scale_rig(rig, Ws / W)
         H, W = Hs, Ws
     if prep.get("band") == "stretch":
         rows = r32(W * CROP_RATIO_REAL)
         per_cam = [stretch_band(img[:, n], {k: v[:, n:n + 1] for k, v in rig.items()}, rows) for n in range(N)]
-        crops = torch.cat([c for c, _ in per_cam], 1)
+        crops, obs_valid = split_ego(torch.cat([c for c, _ in per_cam], 1))
         rig_s = {k: torch.cat([rr[k] for _, rr in per_cam], 1) for k in per_cam[0][1]}
         frac, seen = codes_to_targets(codes, 2)
         return {"images": crops, "rig": rig_s, "pix_valid": None, "frac": frac, "seen": seen,
-                "codes": codes, "virtual": False, "mirrored": torch.zeros(B, dtype=torch.bool, device=device)}
+                "codes": codes, "virtual": False, "mirrored": torch.zeros(B, dtype=torch.bool, device=device),
+                "obs_valid": obs_valid}
     Hc = min(H, r32(W * CROP_RATIO_REAL))
     top = roi_top(rig).clamp(max=float(H - Hc)).round()                                 # (B, N)
     crops = torch.stack([torch.stack([img[b, n, :, int(top[b, n]):int(top[b, n]) + Hc] for n in range(N)])
                          for b in range(B)])
+    crops, obs_valid = split_ego(crops)
     frac, seen = codes_to_targets(codes, 2)
     return {"images": crops, "rig": crop_rows(rig, top, Hc), "pix_valid": None, "frac": frac, "seen": seen,
-            "codes": codes, "virtual": False, "mirrored": torch.zeros(B, dtype=torch.bool, device=device)}
+            "codes": codes, "virtual": False, "mirrored": torch.zeros(B, dtype=torch.bool, device=device),
+            "obs_valid": obs_valid}
 
 
 def prepare_eval_rig(batch: dict, device, spec: dict | None, prep: dict | None = None) -> dict:
@@ -200,7 +222,7 @@ def prepare_eval_rig(batch: dict, device, spec: dict | None, prep: dict | None =
         return prepare(batch, device, train=False, prep=prep)
     if spec.get("real_cams"):
         return prepare_multicam(batch, device, prep)
-    img = batch["img"].to(device, non_blocking=True).float() / 255.0
+    img = attach_ego(batch, batch["img"].to(device, non_blocking=True).float() / 255.0)
     codes = batch["codes"].to(device, non_blocking=True)
     rig = src_rig(batch, device)
     scale = spec.get("res_scale")
@@ -214,12 +236,15 @@ def prepare_eval_rig(batch: dict, device, spec: dict | None, prep: dict | None =
             images, rig2 = stretch_band(img2, scale_rig(rig, Ws / W), r32(Ws * CROP_RATIO_REAL))
         else:
             images, rig2 = crop_real(img2, scale_rig(rig, Ws / W))
+        images, obs_valid = split_ego(images)
         frac, seen = codes_to_targets(codes, 2)
         return {"images": images, "rig": rig2, "pix_valid": None, "frac": frac, "seen": seen, "codes": codes,
-                "virtual": False, "mirrored": torch.zeros(img.shape[0], dtype=torch.bool, device=device)}
+                "virtual": False, "mirrored": torch.zeros(img.shape[0], dtype=torch.bool, device=device),
+                "obs_valid": obs_valid}
     virt = fixed_virtual_rig(rig, spec)
     grid, valid = warp_grid(virt, rig, tuple(img.shape[-2:]))
-    images = render_virtual(img, grid, valid)
+    images, obs_valid = split_ego(render_virtual(img, grid, valid))
     frac, seen = codes_to_targets(codes, 2)
     return {"images": images, "rig": virt, "pix_valid": valid[:, :, None].float(), "frac": frac, "seen": seen,
-            "codes": codes, "virtual": True, "mirrored": torch.zeros(img.shape[0], dtype=torch.bool, device=device)}
+            "codes": codes, "virtual": True, "mirrored": torch.zeros(img.shape[0], dtype=torch.bool, device=device),
+            "obs_valid": obs_valid}

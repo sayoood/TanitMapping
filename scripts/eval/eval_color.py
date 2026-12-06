@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tanitmap import paths  # noqa: E402
 from tanitmap.data import corpus  # noqa: E402
 from tanitmap.data.batch import prepare_eval_rig  # noqa: E402
+from tanitmap.data.egomask import ego_mask  # noqa: E402
 from tanitmap.data.colormap import ColorMosaic, has_colormap, target_weight  # noqa: E402
 from tanitmap.data.datasets import ColorFrameDataset, MultiCamFrameDataset, available, available_multicam  # noqa: E402
 from tanitmap.eval.color import ColorAccumulator, naive_realmap  # noqa: E402
@@ -46,6 +47,7 @@ class ColorMultiCam(Dataset):
     def __init__(self, rec, frames):
         self.mc = MultiCamFrameDataset(rec, CAMS3, frames=frames, dt_cameras=CAMS3, max_dt_ms=20.0)
         self.mo = ColorMosaic(rec.sha12)
+        self.rec = rec
 
     def __len__(self):
         return len(self.mc)
@@ -55,6 +57,9 @@ class ColorMultiCam(Dataset):
         rgb, conf, dmax = self.mo.window(s["pose"].numpy())
         s["rgb_t"] = torch.from_numpy(rgb).permute(2, 0, 1).contiguous()
         s["rgb_w"] = torch.from_numpy(target_weight(conf, dmax, s["codes"].numpy()))
+        ego = np.zeros((s["img"].shape[0], *s["img"].shape[-2:]), np.uint8)      # ego body: front camera only
+        ego[CAMS3.index(corpus.FRONT)] = ego_mask(self.rec, tuple(s["img"].shape[-2:]))
+        s["ego"] = torch.from_numpy(ego)
         return s
 
 
@@ -93,7 +98,7 @@ def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int) -> d
         torch.cuda.synchronize()
         t0 = time.time()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            out = model(x["images"], x["rig"], x["pix_valid"])
+            out = model(x["images"], x["rig"], x["pix_valid"], obs_valid=x["obs_valid"])
         torch.cuda.synchronize()
         t_model += time.time() - t0
         frames += x["images"].shape[0]

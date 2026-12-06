@@ -57,7 +57,7 @@ def observe(images: torch.Tensor, geo: dict, pix_valid: torch.Tensor | None = No
     s = F.grid_sample(images.flatten(0, 1), g, mode="bilinear", padding_mode="zeros", align_corners=False)
     s = s.view(B, N, 3, P).float()
     valid = geo["valid"].float()
-    if pix_valid is not None:                                  # virtual cameras: inside the re-rendered source image
+    if pix_valid is not None:           # virtual cameras: inside the re-rendered source image; not the ego body
         pv = F.grid_sample(pix_valid.flatten(0, 1).to(images.dtype), g, align_corners=False).view(B, N, P).float()
         valid = valid * (pv > 0.5).float()
     w = valid * geo["dens"]
