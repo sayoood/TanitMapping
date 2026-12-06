@@ -46,13 +46,13 @@ def class_weights() -> list[float]:
 
 
 @torch.no_grad()
-def quick_val(model, loader, dev, max_batches=999) -> dict:
+def quick_val(model, loader, dev, max_batches=999, prep: dict | None = None) -> dict:
     model.eval()
     acc = SegAccumulator(device=dev)
     for i, b in enumerate(loader):
         if i >= max_batches:
             break
-        x = prepare(b, dev, train=False)
+        x = prepare(b, dev, train=False, prep=prep)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             out = model(x["images"], x["rig"], x["pix_valid"])
         prob = torch.softmax(upsample_to_fine(crop_gt(out["logits"])), 1)
@@ -86,6 +86,14 @@ def main():
     ap.add_argument("--anchors", choices=["elev", "metric"], default="elev",
                     help="ablation: 'metric' = fixed-height hypotheses instead of elevation angles")
     ap.add_argument("--no-jfe", action="store_true", help="ablation: no Jacobian Footprint Encoding")
+    # recipe experiments (Mode-1 improvement batch)
+    ap.add_argument("--band", choices=["", "stretch"], default="", help="feed the ground band stretched to full rows")
+    ap.add_argument("--in-scale", type=float, default=1.0, help="isotropic input scale (real cameras, virtual widths)")
+    ap.add_argument("--scale-range", default="0.6,1.0", help="random real-camera scale range in training")
+    ap.add_argument("--virt-widths", default="640,768,896", help="virtual camera widths in training")
+    ap.add_argument("--cw-cap", type=float, default=5.0, help="upper clip of the inverse-sqrt-frequency class weights")
+    ap.add_argument("--dice-per-frame", action="store_true")
+    ap.add_argument("--freeze-stages", type=int, default=2, help="frozen backbone stages (0 = all trainable)")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -93,7 +101,11 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
-    cfg = MapperConfig(backbone=args.backbone, anchors=args.anchors, jfe=not args.no_jfe)
+    cfg = MapperConfig(backbone=args.backbone, anchors=args.anchors, jfe=not args.no_jfe,
+                       freeze_stages=args.freeze_stages)
+    prep = {k: v for k, v in (("band", args.band), ("in_scale", args.in_scale)) if v not in ("", 1.0)}
+    if prep:
+        cfg.extra["prep"] = prep
     run = RunDir(args.run, "train_m1", {"args": vars(args), "model": asdict(cfg)})
     model = Mapper(cfg).to(dev)
     if args.init:
@@ -125,7 +137,12 @@ def main():
         ema.model.load_state_dict(sd["ema"])
         opt.load_state_dict(sd["opt"])
         step, best = sd["step"], sd.get("best", -1.0)
-    cw = torch.tensor(class_weights(), device=dev)
+    cw_list = class_weights()
+    if args.cw_cap != 5.0:                                     # recipe experiment: heavier rare classes
+        import numpy as np
+        f = np.array(json.loads((paths.DATA / "class_freq.json").read_text())["freq"])
+        cw_list = np.clip((np.median(f) / np.maximum(f, 1e-9)) ** 0.5, 0.5, args.cw_cap).tolist()
+    cw = torch.tensor(cw_list, device=dev)
 
 
     def train_recs():
@@ -145,7 +162,8 @@ def main():
     vdl = DataLoader(vds, batch_size=8, shuffle=False, num_workers=4)
     run.log({"event": "start", "params_M": n_par / 1e6, "train_clips": len(recs), "train_items": len(ds),
              "val_frames": len(vds)})
-    aug = AugConfig(p_virtual=args.p_virtual)
+    aug = AugConfig(p_virtual=args.p_virtual, scale_range=tuple(float(v) for v in args.scale_range.split(",")),
+                    widths=tuple(int(v) for v in args.virt_widths.split(",")))
     gen = torch.Generator().manual_seed(args.seed + step)
     model.train()
     t_last = time.time()
@@ -163,10 +181,11 @@ def main():
             lr = cosine_lr(step, args.steps, args.warmup, args.lr)
             for g in opt.param_groups:
                 g["lr"] = lr * g["lr_mult"]
-            x = prepare(b, dev, train=True, aug=aug, gen=gen)
+            x = prepare(b, dev, train=True, aug=aug, gen=gen, prep=prep)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 out = model(x["images"], x["rig"], x["pix_valid"])
-            L = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw)
+            L = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw,
+                         dice_per_frame=args.dice_per_frame)
             opt.zero_grad(set_to_none=True)
             L["loss"].backward()
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -187,7 +206,7 @@ def main():
                 run.progress(step, args.steps, loss=rec["loss"], best_mIoU=best)
                 agg = {}
             if step % args.val_every == 0 or step == args.steps:
-                s = quick_val(ema.model, vdl, dev)
+                s = quick_val(ema.model, vdl, dev, prep=prep)
                 model.train()
                 run.log({"step": step, "val": {"mIoU": s["mIoU"], "mIoU_all8": s["mIoU_all8"], "iou": s["iou"],
                                                "ece": s["ece"], "by_range": {k: v["mIoU"] for k, v in s["by_range"].items()}}})

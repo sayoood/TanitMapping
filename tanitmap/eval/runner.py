@@ -30,7 +30,7 @@ from torch.utils.data import DataLoader
 
 from .. import paths
 from ..data.batch import prepare_eval_rig
-from ..data.datasets import FrameDataset, MultiCamFrameDataset, available, available_multicam
+from ..data.datasets import FrameDataset, MultiCamFrameDataset, available, available_multicam, train_val_split
 from ..geometry.bev import N_CLASSES, NOT_SEEN, se2_from_se3, warp_bev, BevGrid
 from ..mapping.aggregator import AggConfig, WorldAggregator
 from ..models.mapper import GT_COLS02, GT_ROWS02, Mapper, MapperConfig, crop_gt
@@ -187,8 +187,13 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
     out_dir.mkdir(parents=True, exist_ok=True)
     variants = suite.get("variants") or {"nominal": None}
     multicam = sorted({c for v in variants.values() if v for c in v.get("real_cams", []) + v.get("dt_cams", [])})
-    recs = (available_multicam(suite.get("split", "eval"), multicam) if multicam
-            else available(suite.get("split", "eval")))
+    split = suite.get("split", "eval")
+    if split == "holdout":                       # the train clips held out for model selection (train_val_split)
+        recs = train_val_split(available("train"))[1]
+        recs = [r for r in recs if all(r.frames_path(c).exists() for c in multicam)]
+    else:
+        recs = available_multicam(split, multicam) if multicam else available(split)
+    prep = (getattr(m1.cfg, "extra", None) or {}).get("prep")    # the model's own data preparation
     if suite.get("rig"):                                           # cross-rig experiments: one mounting variant
         recs = [r for r in recs if r.rig == suite["rig"]]
     recs = recs[:: suite.get("clip_stride", 1)]
@@ -243,7 +248,7 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                     return geo_cache[(B_, hw)]
 
                 for b in dl:
-                    x = prepare_eval_rig(b, dev, vspec)
+                    x = prepare_eval_rig(b, dev, vspec, prep)
                     codes = x["codes"]
                     code_list.append(codes)
                     lab, seen = labels02(codes)

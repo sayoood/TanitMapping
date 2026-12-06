@@ -2,7 +2,8 @@
 
 A *rig tensor* is a dict of tensors with leading dims (B, N):
     kind (B,N) long [0 f-theta, 1 pinhole], size (B,N,2), pp (B,N,2), fw (B,N,6), bw (B,N,6),
-    max_theta (B,N), T (B,N,4,4) camera->rig, and optionally mask (B,N) bool for padded camera slots.
+    max_theta (B,N), T (B,N,4,4) camera->rig, and optionally mask (B,N) bool for padded camera slots and
+    sy (B,N) for an image stretched vertically by sy about the principal point (stretch_rig).
 Pinhole cameras store fw = [0, fx, fy/fx, 0, 0, 0].
 """
 from __future__ import annotations
@@ -62,6 +63,8 @@ def project(rig: dict, p: torch.Tensor):
     fy = fw[..., 1] * torch.where(fw[..., 2] > 0, fw[..., 2], torch.ones_like(fw[..., 2]))
     u = torch.where(is_ft, pp[..., 0] + r_ft * x / rho, pp[..., 0] + fx * x / zc)
     v = torch.where(is_ft, pp[..., 1] + r_ft * y / rho, pp[..., 1] + fy * y / zc)
+    if "sy" in rig:                                  # vertically stretched image (ground-band magnification)
+        v = pp[..., 1] + rig["sy"][:, :, None] * (v - pp[..., 1])
     size = rig["size"][:, :, None]
     valid = (theta < rig["max_theta"][:, :, None]) & torch.where(is_ft, torch.ones_like(is_ft), z > 1e-3)
     valid &= (u >= -0.5) & (u <= size[..., 0] - 0.5) & (v >= -0.5) & (v <= size[..., 1] - 0.5)
@@ -74,6 +77,8 @@ def unproject(rig: dict, uv: torch.Tensor) -> torch.Tensor:
     """uv (B, N, P, 2) -> unit rays in each camera frame (B, N, P, 3)."""
     pp = rig["pp"][:, :, None]
     d = uv - pp
+    if "sy" in rig:
+        d = torch.stack([d[..., 0], d[..., 1] / rig["sy"][:, :, None]], -1)
     r = torch.linalg.norm(d, dim=-1).clamp_min(1e-9)
     fw = rig["fw"][:, :, None]
     bw = rig["bw"][:, :, None]
@@ -88,6 +93,18 @@ def unproject(rig: dict, uv: torch.Tensor) -> torch.Tensor:
     ray_ph = torch.stack([d[..., 0] / fx, d[..., 1] / fy, torch.ones_like(r)], -1)
     ray_ph = ray_ph / torch.linalg.norm(ray_ph, dim=-1, keepdim=True)
     return torch.where((rig["kind"] == 0)[:, :, None, None], ray_ft, ray_ph)
+
+
+def stretch_rig(rig: dict, sy: torch.Tensor) -> dict:
+    """Image stretched vertically by sy (B, N) (pixel-centre convention): v' + 0.5 = sy (v + 0.5)."""
+    out = dict(rig)
+    sy = sy.to(rig["pp"].dtype)
+    pp, size = rig["pp"].clone(), rig["size"].clone()
+    pp[..., 1] = (pp[..., 1] + 0.5) * sy - 0.5
+    size[..., 1] = size[..., 1] * sy
+    out["pp"], out["size"] = pp, size
+    out["sy"] = rig["sy"] * sy if "sy" in rig else sy
+    return out
 
 
 def scale_rig(rig: dict, s: float) -> dict:

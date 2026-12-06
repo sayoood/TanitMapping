@@ -50,7 +50,7 @@ def infer(sha12: str, t: int, ckpt: str, rig_spec: dict | None) -> dict:
     with _gpu_lock:
         m, kind = model(str(full))
         m1 = m.m1 if kind == "m2" else m
-        x = prepare_eval_rig(b, "cuda", rig_spec or None)
+        x = prepare_eval_rig(b, "cuda", rig_spec or None, (getattr(m1.cfg, "extra", None) or {}).get("prep"))
         torch.cuda.synchronize()
         t0 = time.time()
         with torch.autocast("cuda", dtype=torch.bfloat16):

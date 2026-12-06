@@ -124,6 +124,10 @@ class Mapper(nn.Module):
         b04, b08 = self.lift(images, rig, pix_valid, geo)
         out = self.run_bev(b04, b08)
         out["b04"], out["b08"] = b04, b08
+        lb = (self.cfg.extra or {}).get("logit_bias")              # post-hoc per-class biases (fit_logit_bias.py)
+        if lb is not None:
+            out["logits"] = out["logits"] + torch.tensor(lb, device=out["logits"].device,
+                                                         dtype=out["logits"].dtype).view(1, -1, 1, 1)
         if self.cfg.color:
             out["obs"] = observe(images, geo["g01"], pix_valid)
             out["rgb"], out["gate"] = self.color(out["feat04"], out["obs"])

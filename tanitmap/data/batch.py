@@ -8,8 +8,15 @@ import torch
 import torch.nn.functional as F
 
 from ..geometry.bev import codes_to_targets
-from ..geometry.project import scale_rig
+from ..geometry.project import scale_rig, stretch_rig
 from ..geometry.virtual import crop_rows, mirror, render_virtual, roi_top, sample_virtual_rig, warp_grid
+
+# Data-preparation options of a model (MapperConfig.extra["prep"], stored in its checkpoint and used identically in
+# training, evaluation and deployment):
+#   band: "stretch"   feed only the ground band (from the top of the mapped volume to the image bottom), resampled
+#                     to the usual number of rows: more vertical pixels for the far road at the same cost
+#   in_scale: s       isotropic input scale for real cameras (and virtual widths in training)
+PREP_DEFAULT: dict = {}
 
 CROP_RATIO_REAL = 1 / 3        # rows / width fed to the network for real cameras (ground band)
 CROP_RATIO_VIRT = 0.375
@@ -48,6 +55,22 @@ def crop_real(img: torch.Tensor, rig: dict, width: int | None = None):
     return torch.stack(rows)[:, None], crop_rows(rig, top, Hc)
 
 
+def stretch_band(img: torch.Tensor, rig: dict, rows: int):
+    """Ground band of each image, resampled to `rows` rows.  img (B, 3, H, W) float, rig (B, 1) ->
+    (B, 1, 3, rows, W) and the cropped, vertically stretched rig (sy = rows / band height)."""
+    B, _, H, W = img.shape
+    top = roi_top(rig).clamp(max=float(H - 32)).round()                    # (B, 1)
+    outs = []
+    for b in range(B):
+        t = int(top[b, 0])
+        outs.append(F.interpolate(img[b:b + 1, :, t:], size=(rows, W), mode="bilinear", antialias=(H - t) > rows,
+                                  align_corners=False))
+    band = crop_rows(rig, top, 1)
+    hb = (H - top).to(rig["pp"].dtype)
+    band["size"] = torch.stack([rig["size"][..., 0], hb], -1)
+    return torch.cat(outs)[:, None], stretch_rig(band, rows / hb)
+
+
 def photometric(x: torch.Tensor, gen=None) -> torch.Tensor:
     """x (B, N, 3, H, W) in [0, 1]; independent jitter per camera (different ISPs)."""
     B, N = x.shape[:2]
@@ -77,7 +100,10 @@ def photometric(x: torch.Tensor, gen=None) -> torch.Tensor:
 
 
 def prepare(batch: dict, device, train: bool, aug: AugConfig = AugConfig(), gen: torch.Generator | None = None,
-            force_real: bool = False) -> dict:
+            force_real: bool = False, prep: dict | None = None) -> dict:
+    prep = prep or PREP_DEFAULT
+    band = prep.get("band") == "stretch"
+    in_scale = float(prep.get("in_scale", 1.0))
     img = batch["img"].to(device, non_blocking=True).float() / 255.0      # (B, 3, 540, 960)
     codes = batch["codes"].to(device, non_blocking=True)
     rig = src_rig(batch, device)
@@ -95,24 +121,35 @@ def prepare(batch: dict, device, train: bool, aug: AugConfig = AugConfig(), gen:
     if use_virtual:
         nv = int(torch.multinomial(torch.tensor(aug.nv_probs, dtype=torch.float), 1, generator=gen)) + 1
         W = aug.widths[int(torch.randint(len(aug.widths), (1,), generator=gen))]
+        if in_scale != 1.0:
+            W = r32(W * in_scale)
         Hc = r32(W * CROP_RATIO_VIRT)
-        virt = sample_virtual_rig(rig, nv, W, Hc, gen)
+        if band:      # virtual band magnified like the real one: a lower band, stretched to Hc rows
+            sy = float(torch.empty(1).uniform_(1.0, 1.8, generator=gen))
+            Hv = max(32, int(round(Hc / sy)))
+            virt = stretch_rig(sample_virtual_rig(rig, nv, W, Hv, gen),
+                               torch.full(rig["T"].shape[:1] + (nv,), Hc / Hv, device=device))
+        else:
+            virt = sample_virtual_rig(rig, nv, W, Hc, gen)
         grid, valid = warp_grid(virt, rig, tuple(img.shape[-2:]))
         images = render_virtual(img, grid, valid)
         pix_valid = valid[:, :, None].float()
         rig = virt
     else:
-        if train:
-            s = float(torch.empty(1).uniform_(*aug.scale_range, generator=gen))
-            if s < 0.999:
-                H, W = img.shape[-2:]
-                # width on the 32-px grid of the backbone (feature maps then tile the image exactly) and the same
-                # scale on both axes (960 x 540 * k/30 is integral for widths on the 32 grid)
-                Ws = r32(W * s)
-                Hs = int(round(H * Ws / W))
-                img = F.interpolate(img, size=(Hs, Ws), mode="bilinear", antialias=True, align_corners=False)
-                rig = scale_rig(rig, Ws / W)
-        images, rig = crop_real(img, rig)
+        s = float(torch.empty(1).uniform_(*aug.scale_range, generator=gen)) if train else 1.0
+        s *= in_scale
+        if s < 0.999 or s > 1.001:
+            H, W = img.shape[-2:]
+            # width on the 32-px grid of the backbone (feature maps then tile the image exactly) and the same
+            # scale on both axes (960 x 540 * k/30 is integral for widths on the 32 grid)
+            Ws = r32(W * s)
+            Hs = int(round(H * Ws / W))
+            img = F.interpolate(img, size=(Hs, Ws), mode="bilinear", antialias=s < 1, align_corners=False)
+            rig = scale_rig(rig, Ws / W)
+        if band:
+            images, rig = stretch_band(img, rig, r32(img.shape[-1] * CROP_RATIO_REAL))
+        else:
+            images, rig = crop_real(img, rig)
     if train and aug.photometric:
         images = photometric(images, gen)
     frac, seen = codes_to_targets(codes, 2)
@@ -120,13 +157,30 @@ def prepare(batch: dict, device, train: bool, aug: AugConfig = AugConfig(), gen:
             "virtual": use_virtual, "mirrored": m}
 
 
-def prepare_multicam(batch: dict, device) -> dict:
+def prepare_multicam(batch: dict, device, prep: dict | None = None) -> dict:
     """Real multi-camera batch (MultiCamFrameDataset): img (B, N, 3, H, W) uint8 -> per-camera ground-band crops."""
+    prep = prep or PREP_DEFAULT
     img = batch["img"].to(device, non_blocking=True).float() / 255.0
     codes = batch["codes"].to(device, non_blocking=True)
     B, N, _, H, W = img.shape
     r = {k[4:]: v.to(device) for k, v in batch.items() if k.startswith("cam_")}
     rig = {k: (v.long() if k == "kind" else v.float()) for k, v in r.items()}           # (B, N, ...)
+    in_scale = float(prep.get("in_scale", 1.0))
+    if in_scale != 1.0:
+        Ws = r32(W * in_scale)
+        Hs = int(round(H * Ws / W))
+        img = F.interpolate(img.flatten(0, 1), size=(Hs, Ws), mode="bilinear", antialias=in_scale < 1,
+                            align_corners=False).view(B, N, 3, Hs, Ws)
+        rig = scale_rig(rig, Ws / W)
+        H, W = Hs, Ws
+    if prep.get("band") == "stretch":
+        rows = r32(W * CROP_RATIO_REAL)
+        per_cam = [stretch_band(img[:, n], {k: v[:, n:n + 1] for k, v in rig.items()}, rows) for n in range(N)]
+        crops = torch.cat([c for c, _ in per_cam], 1)
+        rig_s = {k: torch.cat([rr[k] for _, rr in per_cam], 1) for k in per_cam[0][1]}
+        frac, seen = codes_to_targets(codes, 2)
+        return {"images": crops, "rig": rig_s, "pix_valid": None, "frac": frac, "seen": seen,
+                "codes": codes, "virtual": False, "mirrored": torch.zeros(B, dtype=torch.bool, device=device)}
     Hc = min(H, r32(W * CROP_RATIO_REAL))
     top = roi_top(rig).clamp(max=float(H - Hc)).round()                                 # (B, N)
     crops = torch.stack([torch.stack([img[b, n, :, int(top[b, n]):int(top[b, n]) + Hc] for n in range(N)])
@@ -136,24 +190,30 @@ def prepare_multicam(batch: dict, device) -> dict:
             "codes": codes, "virtual": False, "mirrored": torch.zeros(B, dtype=torch.bool, device=device)}
 
 
-def prepare_eval_rig(batch: dict, device, spec: dict | None) -> dict:
+def prepare_eval_rig(batch: dict, device, spec: dict | None, prep: dict | None = None) -> dict:
     """Deterministic evaluation input: the recorded camera (spec None) or a fixed virtual rig built from it
-    (agnosticism suites: other camera models, FOVs, resolutions, orientations, positions, camera splits)."""
+    (agnosticism suites: other camera models, FOVs, resolutions, orientations, positions, camera splits).
+    prep: the model's data-preparation options (applied to real cameras)."""
     from ..geometry.virtual import fixed_virtual_rig
 
     if not spec:
-        return prepare(batch, device, train=False)
+        return prepare(batch, device, train=False, prep=prep)
     if spec.get("real_cams"):
-        return prepare_multicam(batch, device)
+        return prepare_multicam(batch, device, prep)
     img = batch["img"].to(device, non_blocking=True).float() / 255.0
     codes = batch["codes"].to(device, non_blocking=True)
     rig = src_rig(batch, device)
     scale = spec.get("res_scale")
     if scale and spec.get("model") is None:          # resolution-only perturbation of the real camera
+        prep = prep or PREP_DEFAULT
+        scale = scale * float(prep.get("in_scale", 1.0))
         H, W = img.shape[-2:]
         Hs, Ws = int(round(H * scale)), int(round(W * scale))
         img2 = F.interpolate(img, size=(Hs, Ws), mode="bilinear", antialias=scale < 1, align_corners=False)
-        images, rig2 = crop_real(img2, scale_rig(rig, Ws / W))
+        if prep.get("band") == "stretch":
+            images, rig2 = stretch_band(img2, scale_rig(rig, Ws / W), r32(Ws * CROP_RATIO_REAL))
+        else:
+            images, rig2 = crop_real(img2, scale_rig(rig, Ws / W))
         frac, seen = codes_to_targets(codes, 2)
         return {"images": images, "rig": rig2, "pix_valid": None, "frac": frac, "seen": seen, "codes": codes,
                 "virtual": False, "mirrored": torch.zeros(img.shape[0], dtype=torch.bool, device=device)}

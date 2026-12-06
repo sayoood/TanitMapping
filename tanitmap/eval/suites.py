@@ -16,6 +16,10 @@ SUITES: dict[str, dict] = {
              "save_preds": True},
     # a third of the clips: used during development and for checkpoint sweeps
     "quick": {"split": "eval", "clip_stride": 3, "frame_stride": 1, "modes": ["m1", "m2", "m3"], "odo_noise": 1.0},
+    # model selection / recipe experiments: the held-out TRAIN clips (never the eval split), 7 frames per clip
+    "holdout": {"split": "holdout", "clip_stride": 1, "frame_stride": 30, "modes": ["m1"]},
+    "holdout_scale": {"split": "holdout", "clip_stride": 1, "frame_stride": 30, "modes": ["m1"], "variants": {
+        "nominal": None, "in_x1.25": {"res_scale": 1.25}, "in_x1.5": {"res_scale": 1.5}}},
     "m1_frames": {"split": "eval", "clip_stride": 1, "frame_stride": 5, "modes": ["m1"]},
     # ego-motion robustness: odometry noise sweep for the two temporal modes
     "odo_sweep": {"split": "eval", "clip_stride": 3, "frame_stride": 1, "modes": ["m2", "m3"],

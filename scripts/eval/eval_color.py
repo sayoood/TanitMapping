@@ -89,7 +89,7 @@ def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int) -> d
     gsum = gn = 0.0
     t_model, frames, made = 0.0, 0, 0
     for b in loader:
-        x = prepare_eval_rig(b, dev, spec)
+        x = prepare_eval_rig(b, dev, spec, (model.cfg.extra or {}).get("prep"))
         torch.cuda.synchronize()
         t0 = time.time()
         with torch.autocast("cuda", dtype=torch.bfloat16):

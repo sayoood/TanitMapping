@@ -52,10 +52,22 @@ python scripts/eval/run_eval.py --suite agnostic --ckpt runs/m1_v1/ckpt_best.pt
 python scripts/eval/bench_latency.py --ckpt runs/m1_v1/ckpt_best.pt
 ```
 
-The whole chain runs unattended: `scripts/pipeline_after_m1.sh` (Mode 2, all evaluations, latency, paper,
-videos), then `scripts/pipeline_ablations.sh` (no map prior; rig-A-only training) and
-`scripts/pipeline_ablations2.sh` (no Jacobian Footprint Encoding, `--no-jfe`; metric height hypotheses,
-`--anchors metric`). Ablations stop at a common step of the main run's schedule and are compared with its snapshot there.
+The whole chain runs unattended:
+- `scripts/pipeline_after_m1.sh`: Mode 2, all evaluations, latency, paper, videos.
+- Then, side by side:
+  - `scripts/pipeline_color.sh`: the road-surface colour map. Targets come from `scripts/data/build_colormap.py`, training from `scripts/train/train_color.py`, evaluation from `scripts/eval/eval_color.py`.
+  - `scripts/pipeline_m1batch.sh`: Mode-1 recipe experiments, each scored on the held-out train clips:
+    - ground band stretched to full rows, `--band stretch`
+    - wider scale range
+    - heavier rare classes with per-frame Dice
+    - unfrozen backbone stages
+    - 1.25x input, `--in-scale`
+
+    After probes of input scale and post-hoc logit biases, it runs a full run combining the winners.
+- Then `scripts/pipeline_ablations.sh`: no map prior; rig-A-only training.
+- Then `scripts/pipeline_ablations2.sh`: no Jacobian Footprint Encoding, `--no-jfe`; metric height hypotheses, `--anchors metric`.
+
+Experiments and ablations stop at a common step of the main run's schedule and are compared with its snapshot there.
 
 ## Data and licence
 
