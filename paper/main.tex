@@ -29,6 +29,9 @@
 
 % ------------------------------------------------------------------ results (generated, kept out of the public repo)
 \IfFileExists{generated/results.tex}{\input{generated/results.tex}}{\input{results_placeholder.tex}}
+% figures that show dataset imagery or results live in figures/private/ (not in the repository)
+\newcommand{\PrivFig}[2]{\IfFileExists{figures/private/#1.pdf}{\includegraphics[width=#2]{figures/private/#1.pdf}}%
+{\fbox{\parbox[c][2.2cm][c]{#2}{\centering\small\emph{#1: results pending}}}}}
 
 \title{\textbf{TanitMap: Rig-Agnostic, Real-Time Camera-Only Mapping of Road Infrastructure\\
 with Geometry-Grounded Set Lifting, Learned Map Priors and Streaming Fusion}}
@@ -354,6 +357,16 @@ so we fit it by block-coordinate least squares with uniform weights, followed by
 kernel from the start would reject the illumination difference itself as an outlier. A stationary clip is
 degenerate (every cell is seen through one pixel only) and stays uncorrected.
 No segmenter or manual label is used.
+
+\begin{figure*}[t]
+\centering
+\PrivFig{colortargets}{0.9\textwidth}
+\caption{\textbf{Colour targets.} (a)~Hood outline per camera mounting, estimated once from many clips, on day
+and night frames of both mountings. (b)~A night mosaic fitted robustly without radiometric calibration: every cell
+takes the brightness of its nearest view, so the road tiles into one headlight-lit patch per frame. (c)~The same
+clip after self-calibration. (d)~The fitted image-space illumination field $G$, showing the two headlight beams.}
+\label{fig:colortargets}
+\end{figure*}
 The colour stage fine-tunes Mode~1 with the colour head added and the semantic loss kept. Photometric
 augmentation is applied identically to the images and the target.
 
@@ -584,9 +597,6 @@ lens and resolution variants and on the real surround rigs, whose cameras differ
 $\{0,\pm0.5\}$\,m at 0.4\,m, equal to the angular hypotheses at 28.6\,m. Prop.~\ref{prop:anchors} predicts the
 largest losses under camera pitch changes and at long range.
 Tables~\ref{tab:ablation} and~\ref{tab:ablgeo} report the results.
-
-\newcommand{\PrivFig}[2]{\IfFileExists{figures/private/#1.pdf}{\includegraphics[width=#2]{figures/private/#1.pdf}}%
-{\fbox{\parbox[c][2.2cm][c]{#2}{\centering\small\emph{#1: results pending}}}}}
 
 \begin{figure*}[t]
 \centering
