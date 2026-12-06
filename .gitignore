@@ -36,3 +36,4 @@ venv/
 frontend/node_modules/
 frontend/dist/
 paper/generated/
+/private/
