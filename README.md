@@ -52,9 +52,12 @@ python scripts/eval/run_eval.py --suite agnostic --ckpt runs/m1_v1/ckpt_best.pt
 python scripts/eval/bench_latency.py --ckpt runs/m1_v1/ckpt_best.pt
 ```
 
-The whole chain runs unattended:
+The whole chain runs unattended.
+The GPU is time-shared, so trainings take turns: one at a time, and only with free memory.
+Evaluations are partly CPU-bound, so they run next to the trainings.
+`bench_latency.py` pauses the other GPU jobs while it measures (SIGSTOP / SIGCONT; `--no-pause` measures under load).
 - `scripts/pipeline_after_m1.sh`: Mode 2, all evaluations, latency, paper, videos.
-- Then, side by side (their trainings take turns: one GPU training at a time, and only with free memory):
+- Side by side with it, once the Mode-2 training is done:
   - `scripts/pipeline_color.sh`: the road-surface colour map. Targets come from `scripts/data/build_colormap.py`, training from `scripts/train/train_color.py`, evaluation from `scripts/eval/eval_color.py`.
   - `scripts/pipeline_m1batch.sh`: Mode-1 recipe experiments, each scored on the held-out train clips:
     - ground band stretched to full rows, `--band stretch`
@@ -68,9 +71,9 @@ The whole chain runs unattended:
 
     After probes of input scale and post-hoc logit biases, it runs a full run (`m1_v2`) combining the winners.
     `scripts/eval/choose_m1_combo.py` picks them, and its latency guard keeps the combination within 100 ms.
-- Then `scripts/pipeline_v2.sh`: full evaluation of `m1_v2`, Mode 2 retrained on it (`m2_v2`), its evaluations, latency, paper.
-- Then `scripts/pipeline_ablations.sh`: no map prior; rig-A-only training.
-- Then `scripts/pipeline_ablations2.sh`: no Jacobian Footprint Encoding, `--no-jfe`; metric height hypotheses, `--anchors metric`.
+- Then `scripts/pipeline_v2.sh`: Mode 2 retrained on `m1_v2` (`m2_v2`) next to the full evaluation of `m1_v2`, then the latency of `m2_v2`, its evaluations, paper.
+- Then, once `m2_v2` is trained, `scripts/pipeline_ablations.sh`: no map prior; rig-A-only training.
+- Then, once those are trained, `scripts/pipeline_ablations2.sh`: no Jacobian Footprint Encoding, `--no-jfe`; metric height hypotheses, `--anchors metric`.
 
 Experiments and ablations stop at a common step of the main run's schedule and are compared with its snapshot there.
 Ablations change the first recipe (`m1_v1`), so each isolates one component.

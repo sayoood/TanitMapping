@@ -7,13 +7,21 @@ Per camera count: Mode-1 eager bf16, Mode-1 TensorRT FP16 (rig-compiled engine),
 The model is built from the checkpoint's own configuration (backbone, lifting levels) and fed at its own input
 size: W = 960 * in_scale (rounded to 32) per camera, cut to the ground band of W/3 rows (960 x 320 by default;
 the stretched band of prep band="stretch" has the same size).  Writes runs/eval/latency/<name>.json.
+
+The GPU is time-shared, so while it runs (engine builds included: TensorRT picks kernels by timing them) the
+benchmark pauses this project's other GPU jobs on the host (trainings, evaluations) with SIGSTOP and resumes them
+afterwards; a detached guard resumes them even if the benchmark is killed.  --no-pause measures under load.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
+import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -30,7 +38,85 @@ from tanitmap.models.temporal import TemporalMapper  # noqa: E402
 SETS = {1: [corpus.FRONT],
         3: [corpus.FRONT, "camera_cross_left_120fov", "camera_cross_right_120fov"],
         7: corpus.CAMERAS_PAI}
+# this project's GPU jobs (the script is argv[1] of a python process; DataLoader workers share the command line)
+GPU_JOBS = ("scripts/train/train_", "scripts/eval/run_eval.py", "scripts/eval/fit_logit_bias.py",
+            "scripts/eval/choose_m1_combo.py", "scripts/eval/eval_color.py", "tests/test_agnostic_props.py")
+
+
+def other_gpu_jobs() -> list[int]:
+    me, out = os.getpid(), []
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit() or int(p.name) == me:
+            continue
+        try:
+            argv = (p / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if len(argv) > 1 and "python" in Path(argv[0].decode(errors="replace")).name and \
+                any(argv[1].decode(errors="replace").startswith(s) for s in GPU_JOBS):
+            out.append(int(p.name))
+    return out
+
+
+class Pauser:
+    """Pauses this project's other GPU jobs (SIGSTOP) and resumes them (SIGCONT).  refresh() also pauses jobs that
+    started since; the paused pids are kept in a file that a detached guard reads to resume them once this process
+    is gone, however it ends."""
+
+    def __init__(self, enabled: bool):
+        self.enabled, self.pids = enabled, []
+        self.file = paths.RUNS / "eval" / "latency" / f".paused_{os.getpid()}"
+        if enabled:
+            self.file.parent.mkdir(parents=True, exist_ok=True)
+            self.file.write_text("")
+            subprocess.Popen(["bash", "-c", f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 5; done; "
+                                            f"kill -CONT $(cat '{self.file}') 2>/dev/null; rm -f '{self.file}'"],
+                             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+
+    def refresh(self):
+        if not self.enabled:
+            return
+        new = [p for p in other_gpu_jobs() if p not in self.pids]
+        if not new:
+            return
+        self.pids += new
+        self.file.write_text(" ".join(map(str, self.pids)))
+        for p in new:
+            try:
+                os.kill(p, signal.SIGSTOP)
+            except ProcessLookupError:
+                pass
+        print(f"paused {len(new)} GPU-job processes: {' '.join(map(str, new))}", flush=True)
+        time.sleep(2)   # let their queued GPU work drain
+
+    def resume(self):
+        for p in self.pids:
+            try:
+                os.kill(p, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        if self.pids:
+            print(f"resumed {len(self.pids)} GPU-job processes", flush=True)
+        self.file.unlink(missing_ok=True)
+
+
+@contextmanager
+def quiet_gpu(enabled: bool):
+    global PAUSER
+    PAUSER = Pauser(enabled)
+    PAUSER.refresh()
+    try:
+        yield PAUSER
+    finally:
+        PAUSER.resume()
+
+
+PAUSER = Pauser(False)
+
+
 def timeit(fn, reps=30, warm=5):
+    PAUSER.refresh()
     for _ in range(warm):
         fn()
     torch.cuda.synchronize()
@@ -50,7 +136,13 @@ def main():
     ap.add_argument("--name", default="")
     ap.add_argument("--no-trt", action="store_true")
     ap.add_argument("--cams", default="1,3,7")
+    ap.add_argument("--no-pause", action="store_true", help="do not pause the other GPU jobs (measure under load)")
     a = ap.parse_args()
+    with quiet_gpu(not a.no_pause):
+        bench(a)
+
+
+def bench(a):
     dev = "cuda"
     torch.backends.cudnn.benchmark = True
     cfg = MapperConfig()
@@ -115,6 +207,7 @@ def main():
                 eng_p = d / f"m1_{n}cam_fp16.engine"
                 with torch.no_grad():
                     export_onnx(dm, (imgs[0],), onnx_p, ["images"], ["logits"])
+                PAUSER.refresh()
                 build_engine(onnx_p, eng_p, fp16=True)
                 runner = TRTRunner(eng_p)
                 x = imgs[0].contiguous()
@@ -137,6 +230,7 @@ def main():
                 onnx2 = d / f"m2_{n}cam.onnx"
                 eng2 = d / f"m2_{n}cam_fp16.engine"
                 export_onnx(dm2, args2, onnx2, names, ["logits", "S04n", "S08n", "E04n", "E08n", "T_used"])
+                PAUSER.refresh()
                 build_engine(onnx2, eng2, fp16=True)
                 r2 = TRTRunner(eng2)
                 feed = dict(zip(names, args2))
@@ -150,6 +244,7 @@ def main():
                 res["m2_trt_fp16"] = {"error": repr(e)[:500]}
         out["results"][str(n)] = res
         print(n, json.dumps({k: v for k, v in res.items() if k != "cameras"}), flush=True)
+    out["paused_jobs"] = len(PAUSER.pids)
     od = paths.RUNS / "eval" / "latency"
     od.mkdir(parents=True, exist_ok=True)
     (od / f"{name}.json").write_text(json.dumps(out, indent=1))

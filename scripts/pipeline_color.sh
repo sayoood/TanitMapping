@@ -12,10 +12,10 @@ RUN=${RUN:-color_v1}
 log() { echo "$(date -Is) $*" | tee -a "$LOG"; }
 step() { log "START $*"; if "$@" >> "$LOG" 2>&1; then log "OK    $*"; else log "FAIL  $*"; fi; }
 mem_gb() { awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo; }
-# one GPU training at a time, and only with headroom (the Mode-1 batch trains in the same window): an OOM on this
-# host could take down the other project's vLLM
+# one GPU training at a time (the GPU is time-shared), and only with headroom (the Mode-1 batch trains in the same
+# window): an OOM on this host could kill a running job or a co-hosted service
 gate() {
-  while pgrep -f "scripts/train/train_" > /dev/null || [ "$(mem_gb)" -lt "${MIN_GB:-18}" ]; do sleep 120; done
+  while pgrep -f "python scripts/train/train_" > /dev/null || [ "$(mem_gb)" -lt "${MIN_GB:-18}" ]; do sleep 120; done
 }
 
 log "color: waiting for the latency benchmark of the main pipeline and for the colour targets"
