@@ -21,7 +21,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tanitmap import paths  # noqa: E402
 from tanitmap.data import calib, corpus  # noqa: E402
-from tanitmap.deploy.runtime import DeployM1, TRTRunner, build_engine, export_onnx  # noqa: E402
+from tanitmap.deploy.runtime import DeployM1, DeployM2, TRTRunner, build_engine, export_onnx  # noqa: E402
 from tanitmap.geometry.virtual import crop_rows, roi_top  # noqa: E402
 from tanitmap.models.mapper import Mapper, MapperConfig  # noqa: E402
 from tanitmap.models.temporal import TemporalMapper  # noqa: E402
@@ -132,6 +132,27 @@ def main():
                 res["m1_trt_fp16"]["engine_MB"] = eng_p.stat().st_size / 1e6
             except Exception as e:  # keep the eager numbers even if export fails
                 res["m1_trt_fp16"] = {"error": repr(e)[:500]}
+            try:                     # Mode 2: one recurrent step with a realistic (warmed-up) state
+                dm2 = DeployM2(tm, rig, (H_CROP, 960)).to(dev).eval()
+                st = {k: v.float().contiguous() for k, v in state["s"].items() if k in ("S04", "S08", "E04", "E08")}
+                Tp = torch.tensor([[[1.0, -0.01, 1.0], [0.01, 1.0, 0.02], [0.0, 0.0, 1.0]]], device=dev)
+                dtt = torch.tensor([0.1], device=dev)
+                args2 = (imgs[0].contiguous(), st["S04"], st["S08"], st["E04"], st["E08"], Tp, dtt)
+                names = ["images", "S04", "S08", "E04", "E08", "T_prior", "dt"]
+                onnx2 = d / f"m2_{n}cam.onnx"
+                eng2 = d / f"m2_{n}cam_fp16.engine"
+                export_onnx(dm2, args2, onnx2, names, ["logits", "S04n", "S08n", "E04n", "E08n", "T_used"])
+                build_engine(onnx2, eng2, fp16=True)
+                r2 = TRTRunner(eng2)
+                feed = dict(zip(names, args2))
+                res["m2_trt_fp16"] = timeit(lambda: r2(**feed))
+                with torch.no_grad():
+                    ref2 = dm2(*args2)[0].float()
+                got2 = r2(**feed)["logits"].float()
+                res["m2_trt_fp16"]["argmax_agreement"] = float((ref2.argmax(1) == got2.argmax(1)).float().mean())
+                res["m2_trt_fp16"]["engine_MB"] = eng2.stat().st_size / 1e6
+            except Exception as e:
+                res["m2_trt_fp16"] = {"error": repr(e)[:500]}
         out["results"][str(n)] = res
         print(n, json.dumps({k: v for k, v in res.items() if k != "cameras"}), flush=True)
     od = paths.RUNS / "eval" / "latency"

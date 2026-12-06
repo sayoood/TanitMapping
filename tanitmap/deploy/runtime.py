@@ -63,6 +63,66 @@ class DeployM1(nn.Module):
         return crop_gt(out["logits"])
 
 
+def _se2(d: torch.Tensor) -> torch.Tensor:
+    """(B, 3) (dx, dy, dyaw) -> (B, 3, 3), built with stack (exports without scatter)."""
+    c, s = torch.cos(d[:, 2]), torch.sin(d[:, 2])
+    z, o = torch.zeros_like(c), torch.ones_like(c)
+    return torch.stack([c, -s, d[:, 0], s, c, d[:, 1], z, z, o], -1).view(-1, 3, 3)
+
+
+class DeployM2(nn.Module):
+    """One Mode-2 step for a fixed rig, exportable to ONNX / TensorRT.
+
+    inputs : images (N, 3, H, W), S04 (1, c4, 256, 160), S08 (1, c8, 128, 80), E04 (1, 1, 256, 160),
+             E08 (1, 1, 128, 80), T_prior (1, 3, 3) previous-rig -> current-rig odometry, dt (1,) seconds
+    outputs: logits (1, 8, 500, 300), the new state (S04, S08, E04, E08) and T_used (1, 3, 3)
+    Same computation as TemporalMapper.step with correction on; the SE(2) inverse is written in closed form
+    (ONNX has no matrix inverse).  The first frame of a drive uses a zero state and T_prior = I: with zero
+    memory and zero evidence the warps and the correction cannot change the output, so it equals Mode 1."""
+
+    def __init__(self, tm, rig: dict, img_hw: tuple[int, int]):
+        super().__init__()
+        from ..models.mapper import GRID04, GRID08
+
+        self.tm = tm.eval()
+        m = tm.m1
+        geo = m.geometry(rig, img_hw)
+        self.lift8 = FrozenLift(m.lift8, geo["g8"])
+        self.lift4 = FrozenLift(m.lift4, geo["g4"])
+        self.g04, self.g08 = GRID04, GRID08
+        self.register_buffer("c04", GRID04.centers().view(1, -1, 2))
+        self.register_buffer("c08", GRID08.centers().view(1, -1, 2))
+
+    def _warp(self, x: torch.Tensor, T: torch.Tensor, grid, centers: torch.Tensor) -> torch.Tensor:
+        R, t = T[:, :2, :2].to(x.dtype), T[:, :2, 2].to(x.dtype)
+        p = torch.einsum("bji,bnj->bni", R, centers.to(x.dtype) - t[:, None])       # R^T (c - t) = T^-1 c
+        g = grid.xy_to_norm(p).view(x.shape[0], grid.H, grid.W, 2)
+        return F.grid_sample(x, g, mode="bilinear", padding_mode="zeros", align_corners=False)
+
+    def forward(self, images, S04, S08, E04, E08, T_prior, dt):
+        tm, m = self.tm, self.tm.m1
+        f = m.backbone(images)
+        p8, p4 = m.neck(f)
+        b08 = self.lift8(p8)
+        b04 = self.lift4(p4)
+        one08 = torch.ones_like(E08)
+        one04 = torch.ones_like(E04)
+        Sw = self._warp(torch.cat([S08, one08], 1), T_prior, self.g08, self.c08)
+        d, _ = tm.pose(Sw[:, :-1], b08, Sw[:, -1:], dt)
+        T = torch.bmm(_se2(d), T_prior)
+        w08 = self._warp(torch.cat([S08, E08, one08], 1), T, self.g08, self.c08)
+        w04 = self._warp(torch.cat([S04, E04, one04], 1), T, self.g04, self.c04)
+        c4, c8 = tm.c4, tm.c8
+        S08p, E08p = w08[:, :c8], w08[:, c8:c8 + 1] * w08[:, -1:]
+        S04p, E04p = w04[:, :c4], w04[:, c4:c4 + 1] * w04[:, -1:]
+        dtv = dt.view(-1, 1, 1, 1)
+        S08n = tm.refine08(tm.gru08(S08p, b08, torch.cat([torch.log1p(E08p), dtv.expand_as(E08p)], 1)))
+        S04n = tm.gru04(S04p, b04, torch.cat([torch.log1p(E04p), dtv.expand_as(E04p)], 1))
+        out = m.bev(S04n, S08n)
+        return (crop_gt(out["logits"]), S04n, S08n, torch.clamp(E04p * 0.97 + 1.0, max=50.0),
+                torch.clamp(E08p * 0.97 + 1.0, max=50.0), T)
+
+
 def export_onnx(module: nn.Module, example: tuple, path: Path, input_names, output_names, opset: int = 20):
     path.parent.mkdir(parents=True, exist_ok=True)
     # the fused nn.MultiheadAttention fast path (aten::_native_multi_head_attention) has no ONNX symbolic;

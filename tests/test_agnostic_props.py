@@ -57,10 +57,12 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     m = Mapper(MapperConfig(pretrained=not a.ckpt))
+    m2_state = None
     if a.ckpt:
         sd = torch.load(paths.ROOT / a.ckpt, map_location="cpu", weights_only=False)
         w = sd.get("ema", sd.get("model"))
         if any(k.startswith("m1.") for k in w):
+            m2_state = w
             w = {k[3:]: v for k, v in w.items() if k.startswith("m1.")}
         m.load_state_dict(w)
     m = m.cuda().eval()
@@ -107,6 +109,33 @@ def main():
         Ld = dm(imgs[0, [0]]).float()
     d = float((crop_gt(L1) - Ld).abs().max())
     res["P2_deploy_vs_train_max_abs_logit_diff"] = d
+    ok &= d < 1e-3
+
+    # P3 Mode-2 deploy step == TemporalMapper.step (fp32, correction on, non-trivial state and weights)
+    from tanitmap.deploy.runtime import DeployM2
+    from tanitmap.models.temporal import TemporalMapper, se2
+
+    tm = TemporalMapper(m).cuda().eval()
+    if m2_state is not None:
+        tm.load_state_dict(m2_state)
+    else:                                                   # random but small: exercise every branch
+        g = torch.Generator(device="cpu").manual_seed(1)
+        with torch.no_grad():
+            for mod in (tm.pose.fc, tm.gru04.h, tm.gru08.h, tm.gru04.zr, tm.gru08.zr):
+                mod.weight.add_(torch.randn(mod.weight.shape, generator=g).cuda() * 0.01)
+    r1 = sub(rig, [0])
+    st = {"S04": torch.randn(1, tm.c4, 256, 160, device="cuda") * 0.5,
+          "S08": torch.randn(1, tm.c8, 128, 80, device="cuda") * 0.5,
+          "E04": torch.rand(1, 1, 256, 160, device="cuda") * 5, "E08": torch.rand(1, 1, 128, 80, device="cuda") * 5}
+    Tp = se2(torch.tensor([1.1], device="cuda"), torch.tensor([0.05], device="cuda"), torch.tensor([0.01], device="cuda"))
+    dtt = torch.tensor([0.1], device="cuda")
+    with torch.no_grad():
+        o_ref, s_ref = tm.step(imgs[:, [0]], r1, dict(st), Tp, dtt, None, correct=True)
+        dm2 = DeployM2(tm, r1, (H, W)).cuda().eval()
+        o_dep = dm2(imgs[0, [0]], st["S04"], st["S08"], st["E04"], st["E08"], Tp, dtt)
+    d = float((crop_gt(o_ref["logits"]).float() - o_dep[0].float()).abs().max())
+    res["P3_m2_deploy_vs_step_max_abs_logit_diff"] = d
+    res["P3_m2_T_used_diff"] = float((s_ref["T_used"] - o_dep[5]).abs().max())
     ok &= d < 1e-3
 
     # per-cell view counts (cameras seeing a 0.4 m cell at any anchor) for real 1/3/7-camera rigs (Corollary 1)
