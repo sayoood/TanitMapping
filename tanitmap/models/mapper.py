@@ -18,6 +18,7 @@ from torch.utils.checkpoint import checkpoint
 from ..geometry.bev import BevGrid
 from .backbone import Backbone, FPNNeck
 from .bevnet import BEVNet
+from .color import ColorHead, observe, ortho_geometry
 from .lifter import GeoLifter
 
 GRID08 = BevGrid(0.8, 0.0, 102.4, 32.0)    # 128 x 80
@@ -49,6 +50,7 @@ class MapperConfig:
     height8: tuple = (-1.0, -0.5, 0.0, 0.5, 1.0)   # metric hypotheses (m), used only with anchors="metric";
     height4: tuple = (-0.5, 0.0, 0.5)              # they equal the angular ones at 28.6 m range
     jfe: bool = True                # Jacobian Footprint Encoding in the descriptor and the coverage descriptors
+    color: bool = False             # road-surface colour head (tanitmap/models/color.py): rgb on a 0.1 m grid
     extra: dict = field(default_factory=dict)
 
 
@@ -62,6 +64,8 @@ class Mapper(nn.Module):
         self.lift8 = GeoLifter(cfg.c8, GRID08, hyp8, cfg.heads8, stride=8, anchors=cfg.anchors, jfe=cfg.jfe)
         self.lift4 = GeoLifter(cfg.c4, GRID04, hyp4, cfg.heads4, stride=4, anchors=cfg.anchors, jfe=cfg.jfe)
         self.bev = BEVNet(cfg.c4, cfg.c8, cfg.dims, cfg.depths, cfg.t_blocks, (GRID04.H, GRID04.W), 32, cfg.n_classes)
+        if cfg.color:
+            self.color = ColorHead(cfg.dims[0])
         if cfg.freeze_stages > 0 and not self.backbone.is_vit:
             frozen = ("embeddings",) + tuple(f"stages.{i}." for i in range(cfg.freeze_stages))
             for n, p in self.backbone.m.named_parameters():
@@ -81,7 +85,10 @@ class Mapper(nn.Module):
         # the ConvNeXt stem (4x4, stride 4) and downsamplers (2x2, stride 2) have no padding: floor sizes
         h8, w8 = H // 4 // 2, W // 4 // 2
         h4, w4 = H // 4, W // 4
-        return {"g8": self.lift8.geometry(rig, (h8, w8)), "g4": self.lift4.geometry(rig, (h4, w4))}
+        geo = {"g8": self.lift8.geometry(rig, (h8, w8)), "g4": self.lift4.geometry(rig, (h4, w4))}
+        if self.cfg.color:
+            geo["g01"] = ortho_geometry(rig, (H, W))
+        return geo
 
     def lift(self, images, rig, pix_valid=None, geo=None):
         """-> (b04 (B, c4, 256, 160), b08 (B, c8, 128, 80))."""
@@ -112,9 +119,14 @@ class Mapper(nn.Module):
         return fn(b04, b08) if (fn is not None and self.training) else self.bev(b04, b08)
 
     def forward(self, images: torch.Tensor, rig: dict, pix_valid: torch.Tensor | None = None, geo: dict | None = None):
+        if self.cfg.color and geo is None:
+            geo = self.geometry(rig, tuple(images.shape[-2:]))
         b04, b08 = self.lift(images, rig, pix_valid, geo)
         out = self.run_bev(b04, b08)
         out["b04"], out["b08"] = b04, b08
+        if self.cfg.color:
+            out["obs"] = observe(images, geo["g01"], pix_valid)
+            out["rgb"], out["gate"] = self.color(out["feat04"], out["obs"])
         return out
 
 

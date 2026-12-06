@@ -101,6 +101,8 @@ then temporal training with odometry noise. All labels are automatic.
 \item \textbf{Two temporal mappers on the same single-frame model}: a learned recurrent Bayes filter with
 ego-motion correction (Mode~2), and an algorithmic world-frame aggregator with registration and logarithmic
 opinion pooling (Mode~3, Prop.~\ref{prop:pool}). We compare them on quality, consistency and speed.
+\item \textbf{A road-surface colour map} from the same forward pass: the true colour of every cell with
+vehicles removed and gaps filled. It is learned from label-free, de-occluded multi-view targets (Sec.~\ref{sec:color}).
 \item \textbf{TanitBench}, a reusable benchmark and tool chain (evaluation registry, interactive mapping
 front end, replay and anomaly labelling), and a Thor deployment path whose rig compilation folds every
 calibration-dependent quantity into constants.
@@ -298,6 +300,36 @@ geometry (lane continuation, intersection topology, crosswalk and arrow placemen
 completing the hidden cells is exactly the imagination task Mode~1 faces beyond its field of view. Stage~1
 initialises Mode~1's BEV network from the prior.
 
+\subsection{Road-surface colour map}
+\label{sec:color}
+Next to the semantic map, Mode~1 can output the true colour of every 0.1\,m cell of the road surface. This is
+an orthophoto of the road with vehicles and other objects removed and gaps filled, i.e.\ the ``real map'' a
+human reads, produced in the same forward pass. The plain projection of the current image onto the ground
+(the classic real map) has two defects. Everything above the road (vehicles, poles, buildings) is smeared along
+the viewing rays, and cells no camera sees stay empty.
+
+\paragraph{Head.} For each cell the head receives (i)~the direct evidence: the colour of the cell's ground point in
+every camera, sampled from the network input through each camera's own projection and fused across cameras by
+footprint density as in Prop.~\ref{prop:jfe}, with its validity and best density; and (ii)~the BEV decoder features
+at 0.4\,m, upsampled $\times4$. A small convolutional head predicts a copy gate $g$ and a generated colour $c$, and
+outputs $g\,\mathrm{observed}+(1-g)\,c$ with $g=0$ where no camera sees the cell. The gate learns without mask
+supervision where the observed pixel is road surface and where it shows something else. There, and where nothing
+is seen, the head generates the colour from context. Like GSL, the head takes the cameras as a set, so it works
+for any rig.
+
+\paragraph{Label-free targets.} For each training clip we gather every frame's ground-plane projection in a
+world-frame raster (0.1\,m, planar poses) and estimate each cell's colour by iteratively re-weighted least
+squares with a Cauchy kernel on the RGB residual. Each observation is weighted by its squared footprint density,
+so the sharpest view dominates. By Prop.~\ref{prop:rerender}(ii), a point at height $h$ projects onto ground
+positions that move with the camera, by an amount growing with $h$ and the camera baseline. Above-ground
+objects therefore disagree with the views that see the road itself and are rejected; moving objects are
+rejected because they occupy a cell only briefly. The inlier share of the final estimate is the target's
+confidence. Two limits remain: a stationary ego provides no parallax, and the ground under a parked car is
+never seen. We therefore restrict the targets to cells whose (automatic) label is a road-surface class, and
+weight them by confidence and by the sharpness of their best view. No mask, segmenter or manual label is used.
+The colour stage fine-tunes Mode~1 with the colour head added and the semantic loss kept. Photometric
+augmentation is applied identically to the images and the target.
+
 \subsection{Designing for a bandwidth-bound SoC}
 Jetson Thor shares about 273\,GB/s of LPDDR bandwidth between CPU and GPU, so the arithmetic intensity of every
 operator decides its cost. Profiling our first prototype showed that depthwise convolutions, GroupNorm,
@@ -494,6 +526,10 @@ pinhole $100^\circ/70^\circ$; equidistant $120^\circ$; tele-only $35^\circ$; yaw
 roll $3^\circ$; height $+0.4$\,m; longitudinal shift $-1$\,m; the front view split into 2 or 3 narrower cameras. Plus
 real 1/3/7-camera rigs from the dataset's surround cameras, with the frames time-aligned to the label within
 20\,ms. Robustness is reported as the mIoU retained relative to the nominal rig.
+\item \textbf{Road-surface colour}: L1 (grey levels) and PSNR against the de-occluded targets of
+Sec.~\ref{sec:color}. Errors are split into cells a camera sees now, cells it sees but where something else covers
+the road (observed colour differs from the target by more than 0.15), and cells no camera sees, and by range.
+The reference is the classic real map, with the same metrics.
 \end{itemize}
 
 % =====================================================================================================
@@ -558,6 +594,7 @@ the 100\,ms budget, and trajectory error of raw vs.\ corrected odometry under in
 \ResTabOdo
 \ResTabAblation
 \ResTabAblGeo
+\ResTabColor
 
 \begin{figure}[t]
 \centering

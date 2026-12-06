@@ -84,6 +84,32 @@ class FrameDataset(Dataset):
         return s
 
 
+class ColorFrameDataset(FrameDataset):
+    """FrameDataset plus road-surface colour targets (tanitmap/data/colormap.py): rgb_t (3, 1000, 600) uint8 and
+    rgb_w (1000, 600) uint8 weight, both in the GT raster convention.  Only clips with a colour mosaic."""
+
+    def __init__(self, split: str = "train", stride: int = 2, recs=None, random_t: bool = True,
+                 frames: list[int] | None = None):
+        from .colormap import has_colormap
+        recs = recs if recs is not None else available(split)
+        super().__init__(split, stride, [r for r in recs if has_colormap(r.sha12)], random_t, frames)
+        self._mosaics: dict = {}
+
+    def __getitem__(self, i):
+        from .colormap import ColorMosaic, target_weight
+        s = super().__getitem__(i)
+        sha = self.recs[s["clip"]].sha12
+        mo = self._mosaics.get(sha)
+        if mo is None:
+            if len(self._mosaics) >= 3:                       # small per-worker cache of decoded mosaics
+                self._mosaics.pop(next(iter(self._mosaics)))
+            mo = self._mosaics[sha] = ColorMosaic(sha)
+        rgb, conf, dmax = mo.window(s["pose"].numpy())
+        s["rgb_t"] = torch.from_numpy(rgb).permute(2, 0, 1).contiguous()
+        s["rgb_w"] = torch.from_numpy(target_weight(conf, dmax, s["codes"].numpy()))
+        return s
+
+
 def train_val_split(recs: list[corpus.ClipRecord], val_mod: int = 50):
     """Deterministic hold-out of ~2 % of the TRAIN clips (by sha12) for model selection: the eval split is reserved
     for reporting and never used to pick checkpoints.  Stable while frames are still arriving."""

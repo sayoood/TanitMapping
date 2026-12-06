@@ -343,6 +343,29 @@ def main():
         L.append(macro("ResTabAblGeo", pending("tab:ablgeo", "Geometry ablations: footprint encoding and "
                                                               "elevation hypotheses.")))
 
+    # ------------------------------------------------------------------ road-surface colour map
+    cfiles = sorted((EVAL / "color").glob("*/results.json"), key=lambda p: p.stat().st_mtime) \
+        if (EVAL / "color").exists() else []
+    cfiles = [p for p in cfiles if "smoke" not in p.parent.name]
+    if cfiles:
+        cr = json.loads(cfiles[-1].read_text())
+        rows = []
+        vname = {"nominal": "front camera", "cams3_split": "3 virtual cameras", "real_3": "3 real cameras"}
+        for v, r in cr["variants"].items():
+            for key, lab in (("baseline_realmap", "classic real map"), ("model", "TanitMap colour head")):
+                s = r[key]
+                rows.append(f"{vname.get(v, esc(v))} & {lab} & {num(s['all']['PSNR'])} & {num(s['all']['L1'])} & "
+                            f"{num(s['seen']['L1'])} & {num(s['occluded']['L1'])} & {num(s['unseen']['L1'])}\\\\")
+        cap = (f"Road-surface colour map on the held-out set ({cr['clips']} clips, every {cr['frame_stride']}th frame, "
+               f"run \\texttt{{{esc(cr['name'])}}}). PSNR in dB; L1 in grey levels (0--255) on all target cells, "
+               f"on cells a camera sees, on seen cells covered by something else (occluded) and on cells no camera "
+               f"sees. The classic real map is the current frame projected onto the ground, gaps filled with the mean "
+               f"colour.")
+        L.append(macro("ResTabColor", table("tab:color", cap, "llrrrrr",
+                                            r"rig & method & PSNR & L1 & seen & occluded & unseen", rows, star=True)))
+    else:
+        L.append(macro("ResTabColor", pending("tab:color", "Road-surface colour map.")))
+
     L.append(macro("ResDiscussion", ""))
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text("\n".join(L) + "\n")

@@ -1,0 +1,87 @@
+"""Road-surface colour targets: per-clip world-frame colour mosaics (built by scripts/data/build_colormap.py)
+and their view in the ego window of one frame.
+
+Files per clip in data/colormap/:
+  <sha12>.jpg       RGB mosaic (JPEG q95), 0.1 m cells, de-occluded road-surface colour
+  <sha12>.aux.png   uint8 x 3: confidence (0..255), best footprint density (16 * (log2 px/cell + 4)), observations
+  <sha12>.json      georeference: mosaic pixel (r, c) has mosaic coords (u0 + (c + .5) res, v0 + (r + .5) res);
+                    world = R(theta) (u, v)
+"""
+from __future__ import annotations
+
+import json
+import math
+
+import cv2
+import numpy as np
+
+from .. import paths
+from ..geometry.bev import FINE, BevGrid
+
+COLORMAP = paths.DATA / "colormap"
+
+
+def has_colormap(sha12: str) -> bool:
+    return (COLORMAP / f"{sha12}.json").exists()
+
+
+def _grid_xy(grid: BevGrid) -> tuple[np.ndarray, np.ndarray]:
+    xs = grid.x_min + (np.arange(grid.H, dtype=np.float64) + 0.5) * grid.res
+    ys = -grid.y_half + (np.arange(grid.W, dtype=np.float64) + 0.5) * grid.res
+    X, Y = np.meshgrid(xs, ys, indexing="ij")
+    return X, Y
+
+
+_GRID_CACHE: dict = {}
+
+
+class ColorMosaic:
+    def __init__(self, sha12: str):
+        self.sha12 = sha12
+        self.geo = json.loads((COLORMAP / f"{sha12}.json").read_text())
+        self._rgb = None
+        self._aux = None
+
+    def load(self):
+        if self._rgb is None:
+            bgr = cv2.imread(str(COLORMAP / f"{self.sha12}.jpg"), cv2.IMREAD_COLOR)
+            self._rgb = np.ascontiguousarray(bgr[:, :, ::-1])
+            self._aux = cv2.imread(str(COLORMAP / f"{self.sha12}.aux.png"), cv2.IMREAD_UNCHANGED)
+        return self._rgb, self._aux
+
+    def window(self, T_world_rig: np.ndarray, grid: BevGrid = FINE):
+        """Ego-window view of the mosaic at a frame pose (4x4 or 3x3 SE(2)).
+        Returns rgb (H, W, 3) uint8, conf (H, W) uint8 and the best footprint density dmax (H, W) float32
+        (image px^2 per 0.1 m cell) in the GT raster convention (row 0 nearest, col 0 right).
+        Cells outside the mosaic get conf 0."""
+        rgb, aux = self.load()
+        if grid not in _GRID_CACHE:
+            _GRID_CACHE[grid] = _grid_xy(grid)
+        X, Y = _GRID_CACHE[grid]
+        T = np.asarray(T_world_rig, np.float64)
+        yaw = math.atan2(T[1, 0], T[0, 0])
+        tx, ty = (T[0, 3], T[1, 3]) if T.shape == (4, 4) else (T[0, 2], T[1, 2])
+        c, s = math.cos(yaw), math.sin(yaw)
+        Xw, Yw = c * X - s * Y + tx, s * X + c * Y + ty
+        g = self.geo
+        ct, st = math.cos(g["theta"]), math.sin(g["theta"])
+        u, v = ct * Xw + st * Yw, -st * Xw + ct * Yw
+        mc = ((u - g["u0"]) / g["res"] - 0.5).astype(np.float32)
+        mr = ((v - g["v0"]) / g["res"] - 0.5).astype(np.float32)
+        out = cv2.remap(rgb, mc, mr, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        conf = cv2.remap(np.ascontiguousarray(aux[..., 0]), mc, mr, cv2.INTER_NEAREST,
+                         borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        dq = cv2.remap(np.ascontiguousarray(aux[..., 1]), mc, mr, cv2.INTER_NEAREST,
+                       borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        dmax = np.exp2(dq.astype(np.float32) / 16 - 4) * (dq > 0)
+        return out, conf, dmax
+
+
+def target_weight(conf: np.ndarray, dmax: np.ndarray, codes: np.ndarray) -> np.ndarray:
+    """Training/evaluation weight of a colour target cell, uint8 0..255:
+    confidence x sharpness of the best view (1 at >= 1 image px per cell, sqrt below) x road surface
+    (label classes 1..7: drivable, markings, crosswalk, edge, hatched, sidewalk/verge; class 0 'seen, no map class'
+    covers buildings, vegetation and objects, whose ground-plane projection is not their colour)."""
+    sharp = np.sqrt(np.clip(dmax, 0.0, 1.0))
+    road = (codes >= 1) & (codes <= 7)
+    return np.round(conf.astype(np.float32) * sharp * road).astype(np.uint8)
