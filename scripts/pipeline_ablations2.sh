@@ -54,5 +54,5 @@ step "$PY" scripts/train/train_m1.py --run m1_metricz --steps 40000 --stop-at "$
   --init-bev "$PRIOR" --anchors metric
 evals m1_metricz &
 wait
-(cd paper && step bash build.sh)
+step bash paper/build.sh
 log "ablations2: done"

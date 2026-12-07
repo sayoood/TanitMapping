@@ -25,5 +25,5 @@ while pgrep -f "^../../venv/bin/python scripts/data/build_colormap.py" > /dev/nu
 gate
 step "$PY" scripts/train/train_color.py --run "$RUN" --init runs/m1_v1/ckpt_best.pt --steps 12000
 step "$PY" scripts/eval/eval_color.py --ckpt "runs/$RUN/ckpt_best.pt" --name "$RUN"
-(cd paper && step bash build.sh)
+step bash paper/build.sh
 log "color: done"

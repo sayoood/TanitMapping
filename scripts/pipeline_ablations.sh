@@ -53,5 +53,5 @@ step "$PY" scripts/train/train_m1.py --run m1_rigA --steps 40000 --stop-at "$STO
 log "ablations: trainings done"
 xrig m1_rigA &
 wait
-(cd paper && step bash build.sh)
+step bash paper/build.sh
 log "ablations: done"

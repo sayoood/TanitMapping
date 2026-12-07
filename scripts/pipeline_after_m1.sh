@@ -31,7 +31,7 @@ step "$PY" scripts/eval/run_eval.py --suite core --ckpt "runs/$M1/ckpt_best.pt" 
 step "$PY" scripts/eval/run_eval.py --suite agnostic --ckpt "runs/$M1/ckpt_best.pt" --name "$M1"
 step "$PY" scripts/eval/run_eval.py --suite realcams --ckpt "runs/$M1/ckpt_best.pt" --name "$M1"
 step "$PY" scripts/eval/run_eval.py --suite odo_sweep --ckpt "runs/$M1/ckpt_best.pt" --name "$M1"
-(cd paper && step bash build.sh)
+step bash paper/build.sh
 
 log "pipeline: waiting for $M2"
 wait_done "$M2"
@@ -39,7 +39,7 @@ step "$PY" scripts/eval/run_eval.py --suite core --ckpt "runs/$M2/ckpt_best.pt" 
 step "$PY" scripts/eval/run_eval.py --suite odo_sweep --ckpt "runs/$M2/ckpt_best.pt" --name "$M2"
 step "$PY" scripts/eval/run_eval.py --suite realcams --ckpt "runs/$M2/ckpt_best.pt" --name "$M2"
 step "$PY" scripts/eval/bench_latency.py --ckpt "runs/$M2/ckpt_best.pt" --name "$M2"
-(cd paper && step bash build.sh)
+step bash paper/build.sh
 
 # overlay videos for three evaluation clips with saved predictions (first, middle, last)
 CLIPS=$(ls "$R/eval/core/$M1/preds" 2>/dev/null | sed 's/\.npz$//' | awk 'NR==1{a=$0} {b[NR]=$0} END{print a, b[int(NR/2)+1], b[NR]}')

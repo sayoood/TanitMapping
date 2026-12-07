@@ -44,11 +44,11 @@ step "$PY" tests/test_agnostic_props.py --ckpt "runs/$M1/ckpt_best.pt" --name "$
 for suite in core agnostic realcams odo_sweep; do
   step "$PY" scripts/eval/run_eval.py --suite "$suite" --ckpt "runs/$M1/ckpt_best.pt" --name "$M1"
 done
-(cd paper && step bash build.sh)
+step bash paper/build.sh
 
 wait "$TRAIN"
 for suite in core odo_sweep realcams; do
   step "$PY" scripts/eval/run_eval.py --suite "$suite" --ckpt "runs/$M2/ckpt_best.pt" --name "$M2"
 done
-(cd paper && step bash build.sh)
+step bash paper/build.sh
 log "v2: done"
