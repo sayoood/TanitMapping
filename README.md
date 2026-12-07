@@ -33,7 +33,7 @@ tanitmap/            library: data, geometry, models, mapping (Mode 3), training
 scripts/data/        dataset packing (frames, labels, surround cameras)
 scripts/train/       train_prior.py (Stage 0), train_m1.py (Stage 1), train_m2.py (Stage 2), profilers
 scripts/eval/        run_eval.py (suites), bench_latency.py (eager / TensorRT, 1/3/7 cameras)
-scripts/viz/         calibration checks, overlay videos, explainer motion graphics
+scripts/viz/         calibration checks, overlay videos (map classes, road colour), explainer motion graphics
 scripts/paper/       make_results.py: results tables for the paper (generated, git-ignored)
 tests/               structural property tests
 frontend/            React + TypeScript mapping tool

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Road-surface colour map (Stage 1c) on the compute host.
 # Waits until the main pipeline has measured latency (so that benchmark runs on a quiet GPU) and until the colour
-# targets are built, then trains the colour head on top of the Mode-1 checkpoint and evaluates it.
+# targets are built, then trains the colour head on top of the Mode-1 checkpoint, evaluates it and renders the
+# colour-map videos.
 #
 #   setsid nohup bash scripts/pipeline_color.sh < /dev/null > ../../logs/color.out 2>&1 &
 set -u
@@ -25,5 +26,8 @@ while pgrep -f "^../../venv/bin/python scripts/data/build_colormap.py" > /dev/nu
 gate
 step "$PY" scripts/train/train_color.py --run "$RUN" --init runs/m1_v1/ckpt_best.pt --steps 12000
 step "$PY" scripts/eval/eval_color.py --ckpt "runs/$RUN/ckpt_best.pt" --name "$RUN"
+# colour-map videos of the clips the main pipeline renders (first, middle and last clip of the core suite)
+CLIPS=$(ls ../../runs/eval/core/m1_v1/preds 2>/dev/null | sed 's/\.npz$//' | awk 'NR==1{a=$0} {b[NR]=$0} END{print a, b[int(NR/2)+1], b[NR]}')
+for c in $CLIPS; do step "$PY" scripts/viz/render_color_video.py --clip "$c" --ckpt "runs/$RUN/ckpt_best.pt"; done
 step bash paper/build.sh
 log "color: done"
