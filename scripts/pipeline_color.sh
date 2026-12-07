@@ -9,7 +9,7 @@ set -u
 cd "$(dirname "$0")/.."
 PY=../../venv/bin/python
 LOG=../../logs/color.log
-RUN=${RUN:-color_v1}
+RUN=${RUN:-color_v2}          # v2: head 2 (relit copy, supervised gate, road mask) on cm3 targets
 log() { echo "$(date -Is) $*" | tee -a "$LOG"; }
 step() { log "START $*"; if "$@" >> "$LOG" 2>&1; then log "OK    $*"; else log "FAIL  $*"; fi; }
 mem_gb() { awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo; }

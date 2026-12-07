@@ -1,16 +1,22 @@
 #!/usr/bin/env python
-"""Road-surface colour targets: one de-occluded world-frame colour mosaic per clip, built without labels.
+"""Road-surface colour targets: one de-occluded world-frame colour mosaic of the paved road per clip.
 
-  python scripts/data/build_colormap.py --sets eval,val,train --limit-train 1500 [--debug]
+  python scripts/data/build_colormap.py --sets eval,val,train --limit-train 1500 [--debug] [--out-dir DIR]
 
 Every front-camera frame is projected onto its local ground plane (z = 0 of the rig frame at that time) and
-gathered in a world-frame raster at 0.1 m (planar SE(2) poses).  The colour of a cell is a robust M-estimate over
-all its observations: iteratively re-weighted least squares with a Cauchy kernel on the RGB residual. Each
-observation is weighted by its squared ground-footprint density (pixels per cell), so the sharpest views dominate.
+gathered in a world-frame raster at 0.1 m (planar SE(2) poses).  Only cells the frame's map label marks as paved
+road surface (tanitmap.geometry.bev.ROAD_SURFACE, dilated by --road-dilate cells) take observations: verges,
+vegetation, kerbs and barriers are not flat, so their ground-plane projection is a smear, not a colour (cm2 took
+them in, and beside motorways they were most of the mosaic).  The colour of a cell is a robust M-estimate over all
+its observations: iteratively re-weighted least squares with a Cauchy kernel on the RGB residual whose scale is
+annealed from 4 sigma down to sigma (graduated non-convexity), starting from the weighted mean.  cm2 started from
+the nearest view, so a vehicle in that view could lock in.  Each observation is weighted by its squared
+ground-footprint density (pixels per cell), so the sharpest views dominate.
 That density is capped at its value for ground --cap-m metres straight ahead: nearer views count equally, so the
 few views from right in front of the vehicle cannot outweigh the rest. Those views are where the ego shadow and
 any ego-body remnant appear. Pixels of the ego body are excluded with the rig ego mask
-(tanitmap/data/egomask.py).
+(tanitmap/data/egomask.py).  The weight also fades to zero over --feather-px pixels towards the image border and
+the ego body, so neighbouring frames blend instead of leaving one hard seam (a wedge) per frame.
 Before the robust fit, the clip is radiometrically self-calibrated (photometric_align): log colour = log albedo +
 G(image position) + E(frame).  G is a smooth illumination field (the headlight pattern at night, vignetting) and
 E the exposure.  Without it, every cell takes the brightness of its nearest view, and night mosaics tile into
@@ -32,6 +38,7 @@ import json
 import math
 import sys
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -46,13 +53,19 @@ from tanitmap.data import calib, corpus  # noqa: E402
 from tanitmap.data.colormap import COLORMAP  # noqa: E402
 from tanitmap.data.datasets import GTPACK, available, train_val_split  # noqa: E402
 from tanitmap.data.jpk import JpkReader  # noqa: E402
-from tanitmap.geometry.bev import se2_from_se3  # noqa: E402
+from tanitmap.geometry.bev import ROAD_SURFACE, se2_from_se3  # noqa: E402
 from tanitmap.geometry.project import project  # noqa: E402
 from tanitmap.server.data_api import ego_mask  # noqa: E402
 
 RES = 0.1
 X_MAX, Y_HALF = 100.0, 30.0
-VERSION = "cm2"          # cm2: rig ego masks, density cap
+VERSION = "cm3"          # cm2: rig ego masks, density cap; cm3: road surface only, feathered views, annealed IRLS
+OUT = COLORMAP           # --out-dir
+
+
+def smooth01(x: torch.Tensor) -> torch.Tensor:
+    x = x.clamp(0, 1)
+    return x * x * (3 - 2 * x)
 
 
 def georef(T2: np.ndarray) -> dict:
@@ -162,7 +175,8 @@ def photometric_align(col, idx, binv, frv, NC: int, NF: int, dev, iters: int = 8
 
 @torch.no_grad()
 def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: bool, pool: ThreadPoolExecutor,
-          stride: int = 1, cap_m: float = 6.0, photo: bool = True) -> dict:
+          stride: int = 1, cap_m: float = 6.0, photo: bool = True, road_dilate: int = 3,
+          feather_px: float = 24.0, dens_pow: float = 2.0, near_ramp_m: float = 5.0) -> dict:
     tg0 = time.time()
     J = JpkReader(rec.frames_path())
     G = JpkReader(GTPACK / f"{rec.sha12}.gtk")
@@ -176,7 +190,40 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
     cam = calib.cam_arrays(rec.clip_id, corpus.FRONT, J.header["scale"])
     rig = {k: (torch.as_tensor(v).to(dev).long()[None, None] if k == "kind" else
                torch.as_tensor(v, dtype=torch.float32).to(dev)[None, None]) for k, v in cam.items()}
-    hood = torch.from_numpy(ego_mask(rec.sha12)).to(dev).float()[None, None]
+    hood_np = ego_mask(rec.sha12)
+    hood = torch.from_numpy(hood_np).to(dev).float()[None, None]
+    # distance (px) of every image pixel to the ego body, for the feathered weight
+    hdist = cv2.distanceTransform((~hood_np).astype(np.uint8), cv2.DIST_L2, 5) if hood_np.any() else \
+        np.full(hood_np.shape, 1e4, np.float32)
+    hdist = torch.from_numpy(hdist.astype(np.float32)).to(dev)[None, None]
+    gh, gw = G.header["shape"]
+    road_lut = torch.zeros(256, dtype=torch.bool, device=dev)
+    road_lut[list(ROAD_SURFACE)] = True
+
+    def road_cells(t: int) -> torch.Tensor:
+        """(gh, gw) bool: paved road in frame t's label window, dilated by road_dilate cells."""
+        c = np.frombuffer(zlib.decompress(G.raw(t)), np.uint8).reshape(gh, gw)
+        m = road_lut[torch.from_numpy(c.copy()).to(dev).long()].float()[None, None]
+        if road_dilate > 0:
+            m = F.max_pool2d(m, 2 * road_dilate + 1, 1, road_dilate)
+        return m[0, 0] > 0
+
+    # near ramp: a view's weight rises over near_ramp_m metres of ground from the blind zone in front of the car
+    # (bonnet, image bottom).  Without it a cell switches abruptly from one frame's nearest view to the next frame's,
+    # and the mosaic tiles into one band per frame wherever the illumination differs between frames.
+    XX, YY = torch.meshgrid((torch.arange(gh, device=dev) + 0.5) * RES,
+                            -Y_HALF + (torch.arange(gw, device=dev) + 0.5) * RES, indexing="ij")
+    uvg, vg, _, _ = project(rig, torch.stack([XX, YY, torch.zeros_like(XX)], -1).view(1, -1, 3))
+    Hi0, Wi0 = hood_np.shape
+    grg = torch.stack([(uvg[..., 0] + 0.5) / Wi0 * 2 - 1, (uvg[..., 1] + 0.5) / Hi0 * 2 - 1], -1).view(1, 1, -1, 2)
+    hg = F.grid_sample(hood, grg.float(), align_corners=False).view(gh, gw)
+    blind = (~(vg.view(gh, gw) & (hg < 0.5)) & (XX < 20.0)).cpu().numpy()
+    if near_ramp_m > 0 and blind.any():
+        near = cv2.distanceTransform((~blind).astype(np.uint8), cv2.DIST_L2, 5) * RES
+        ramp = smooth01(torch.from_numpy(near.astype(np.float32)).to(dev) / near_ramp_m)
+    else:
+        ramp = torch.ones(gh, gw, device=dev)
+    del XX, YY, uvg, vg, grg, hg
     pc = torch.tensor([[[cap_m, 0.0, 0.0]]], device=dev)
     u0c, _, _, _ = project(rig, pc)
     uxc, _, _, _ = project(rig, pc + pc.new_tensor([RES, 0, 0]))
@@ -189,6 +236,7 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
     nobs = torch.zeros(NC, device=dev)
     dmax = torch.zeros(NC, device=dev)
     idx_l, col_l, ld_l = [], [], []            # per observation: cell (int32), colour (uint8), log2 density (fp16)
+    fe_l = []                                  # feather weight (fp16)
     bin_l, fr_l = [], []                       # image bin and frame (int16) for the radiometric calibration
     futs = {t: pool.submit(J.decode, t) for t in range(0, min(n, 8 * stride), stride)}
     for t in range(0, n, stride):
@@ -212,7 +260,12 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
         y = Ti[1, 0] * X + Ti[1, 1] * Y + Ti[1, 2]
         keep = (x >= 0) & (x < X_MAX) & (y.abs() < Y_HALF)
         rr, cc, x, y = rr[keep], cc[keep], x[keep].float(), y[keep].float()
-        del X, Y, mu, mv, keep
+        gi, gj = (x / RES).long().clamp(0, gh - 1), ((y + Y_HALF) / RES).long().clamp(0, gw - 1)
+        on = road_cells(t)[gi, gj]
+        rr, cc, x, y, gi, gj = rr[on], cc[on], x[on], y[on], gi[on], gj[on]
+        del X, Y, mu, mv, keep, on
+        if x.numel() == 0:
+            continue
         p = torch.stack([x, y, torch.zeros_like(x)], -1)[None]
         uv, valid, _, _ = project(rig, p)
         ux, _, _, _ = project(rig, p + p.new_tensor([RES, 0, 0]))
@@ -223,26 +276,33 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
         gr = torch.stack([(uv[..., 0] + 0.5) / Wi * 2 - 1, (uv[..., 1] + 0.5) / Hi * 2 - 1], -1).view(1, 1, -1, 2)
         col = F.grid_sample(img, gr, align_corners=False)[0, :, 0]                  # (3, P)
         hm = F.grid_sample(hood, gr, align_corners=False).view(-1)
+        hd = F.grid_sample(hdist, gr, align_corners=False).view(-1)
         ok = valid.view(-1) & (hm < 0.5) & (dens > 1e-4)
         i_f = rr[ok] * Wm + cc[ok]
         d_f = dens[ok]
+        uvf = uv.reshape(-1, 2)[ok]
+        bd = torch.minimum(torch.minimum(uvf[:, 0], Wi - 1 - uvf[:, 0]), torch.minimum(uvf[:, 1], Hi - 1 - uvf[:, 1]))
+        fe = smooth01(bd / feather_px) * smooth01(hd[ok] / (feather_px / 2)) * ramp[gi[ok], gj[ok]]
         nobs.index_add_(0, i_f, torch.ones_like(d_f))
         dmax.scatter_reduce_(0, i_f, d_f, "amax", include_self=True)
         idx_l.append(i_f.int())
         col_l.append((col[:, ok].T * 255).round().byte())
         ld_l.append(torch.log2(d_f).half())
-        uvf = uv.reshape(-1, 2)[ok]
+        fe_l.append(fe.clamp_min(1e-3).half())
         bu = (uvf[:, 0] / Wi * NBU).long().clamp(0, NBU - 1)
         bv = (uvf[:, 1] / Hi * NBV).long().clamp(0, NBV - 1)
         bin_l.append((bv * NBU + bu).short())
         fr_l.append(torch.full_like(bu, t // stride).short())
     torch.cuda.synchronize()
     t_gather = time.time() - tg0
+    if not idx_l:
+        return {"skipped": "no road surface in view"}
     idx = torch.cat(idx_l)
     col = torch.cat(col_l)
     ld = torch.cat(ld_l)
+    fe = torch.cat(fe_l)
     binv, frv = torch.cat(bin_l), torch.cat(fr_l)
-    del idx_l, col_l, ld_l, bin_l, fr_l
+    del idx_l, col_l, ld_l, fe_l, bin_l, fr_l
     M = idx.numel()
     naive_raw = None
     photo_stats = {}
@@ -268,8 +328,8 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
             ws.index_add_(0, ii, w)
         return acc / ws.clamp_min(1e-20)[:, None]
 
-    def b(sl, p=1.0):                                         # min(density, density at cap_m)^(2p)
-        return torch.exp2(2 * p * ld[sl].float().clamp(max=ld_cap))
+    def b(sl):                                                # min(density, density at cap_m)^dens_pow x feather
+        return torch.exp2(dens_pow * ld[sl].float().clamp(max=ld_cap)) * fe[sl].float()
 
     def resid(sl, ii, est):
         return (col[sl].float() / 255 - est[ii]).norm(dim=1)
@@ -284,12 +344,12 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
         del naive_raw, col_c
         if "_G" in photo_stats:
             gimg = (torch.exp(photo_stats["_G"]).view(NBV, NBU, 3) * 128).clamp(0, 255).byte().cpu().numpy()
-            cv2.imwrite(str(COLORMAP / f"{rec.sha12}.gain.png"),
+            cv2.imwrite(str(OUT / f"{rec.sha12}.gain.png"),
                         cv2.resize(gimg[:, :, ::-1], (NBU * 10, NBV * 10), interpolation=cv2.INTER_NEAREST))
-    est = wmean(lambda sl, ii: b(sl, 2.0))                    # start from (nearly) the sharpest view of each cell
-    for _ in range(iters):
+    est = wmean(lambda sl, ii: b(sl))                         # weighted mean, then a shrinking robust kernel
+    for s in [4 * sigma, 2 * sigma] + [sigma] * iters:
         prev = est
-        est = wmean(lambda sl, ii: b(sl) / (1 + (resid(sl, ii, prev) / sigma) ** 2))
+        est = wmean(lambda sl, ii: b(sl) / (1 + (resid(sl, ii, prev) / s) ** 2))
     num = torch.zeros(NC, device=dev)
     den = torch.zeros(NC, device=dev)
     for sl, ii in chunks():
@@ -312,19 +372,20 @@ def build(rec: corpus.ClipRecord, dev: str, sigma: float, iters: int, debug: boo
                        ((torch.log2(dmax.clamp_min(1e-6)) + 4) * 16).clamp(0, 255).round(),
                        nobs.clamp(max=255)], -1)
     aux = crop(aux).byte().cpu().numpy()
-    COLORMAP.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(COLORMAP / f"{rec.sha12}.jpg"), rgb[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
-    cv2.imwrite(str(COLORMAP / f"{rec.sha12}.aux.png"), aux)
+    OUT.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(OUT / f"{rec.sha12}.jpg"), rgb[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
+    cv2.imwrite(str(OUT / f"{rec.sha12}.aux.png"), aux)
     if debug:
         nv = (crop(naive).clamp(0, 1) * 255).round().byte().cpu().numpy()
-        cv2.imwrite(str(COLORMAP / f"{rec.sha12}.naive.jpg"), nv[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
+        cv2.imwrite(str(OUT / f"{rec.sha12}.naive.jpg"), nv[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
     geo = {"theta": g["theta"], "u0": g["u0"] + ca * RES, "v0": g["v0"] + ra * RES, "res": RES,
            "H": rb - ra, "W": cb - ca, "version": VERSION, "sigma": sigma, "iters": iters, "frames": n, "cap_m": cap_m,
+           "road_dilate": road_dilate, "feather_px": feather_px, "dens_pow": dens_pow, "near_ramp_m": near_ramp_m,
            "observations": int(idx.numel()), "seen_cells": int(occ.sum()),
            "conf_mean_seen": float(conf.view(Hm, Wm)[occ].mean()),
            "t_gather_s": round(t_gather, 1), "t_photo_s": round(t_photo, 1), "t_irls_s": round(t_irls, 1),
            "photo": photo, **{k: v for k, v in photo_stats.items() if not k.startswith("_")}}
-    (COLORMAP / f"{rec.sha12}.json").write_text(json.dumps(geo))
+    (OUT / f"{rec.sha12}.json").write_text(json.dumps(geo))
     return geo
 
 
@@ -346,10 +407,23 @@ def main():
     ap.add_argument("--cap-m", type=float, default=6.0, help="density cap: ground this far straight ahead")
     ap.add_argument("--no-photo", action="store_true", help="skip the radiometric self-calibration")
     ap.add_argument("--force", action="store_true")
-    ap.add_argument("--frame-stride", type=int, default=2, help="observation frames (10 Hz grid): 2 = 5 Hz")
+    ap.add_argument("--shard", default="0/1", help="i/n: build every n-th clip from the i-th (parallel builders)")
+    ap.add_argument("--frame-stride", type=int, default=1,
+                    help="observation frames on the 10 Hz grid (cm3: 1; cm2 used 2 = 5 Hz, too few views to blend)")
+    ap.add_argument("--road-dilate", type=int, default=3, help="road label dilation (cells of 0.1 m)")
+    ap.add_argument("--feather-px", type=float, default=24.0,
+                    help="weight ramp towards the image border (ego body: half of it), pixels at 960 x 540")
+    ap.add_argument("--dens-pow", type=float, default=2.0,
+                    help="observation weight = min(density, density at --cap-m) ^ dens_pow (cm2: 2)")
+    ap.add_argument("--near-ramp-m", type=float, default=5.0,
+                    help="view weight ramp (m of ground) from the blind zone in front of the car")
+    ap.add_argument("--out-dir", default="", help="write here instead of data/colormap (trials)")
     ap.add_argument("--min-avail-gb", type=float, default=10.0,
                     help="wait while the host has less available memory (shared machine)")
     a = ap.parse_args()
+    global OUT
+    if a.out_dir:
+        OUT = Path(a.out_dir).resolve()
     if a.clips:
         recs = [corpus.get(s) for s in a.clips.split(",")]
     else:
@@ -362,11 +436,13 @@ def main():
                 recs += va
             elif s == "train":
                 recs += sorted(tr, key=lambda r: r.sha12)[:a.limit_train]
+    si, sn = (int(v) for v in a.shard.split("/"))
+    recs = recs[si::sn]
     pool = ThreadPoolExecutor(6)
     t0 = time.time()
     done = 0
     for i, r in enumerate(recs):
-        jp = COLORMAP / f"{r.sha12}.json"
+        jp = OUT / f"{r.sha12}.json"
         if not a.force and jp.exists() and json.loads(jp.read_text()).get("version") == VERSION:
             continue
         waited = 0
@@ -377,7 +453,8 @@ def main():
             waited += 1
         t1 = time.time()
         try:
-            geo = build(r, "cuda", a.sigma, a.iters, a.debug, pool, a.frame_stride, a.cap_m, not a.no_photo)
+            geo = build(r, "cuda", a.sigma, a.iters, a.debug, pool, a.frame_stride, a.cap_m, not a.no_photo,
+                        a.road_dilate, a.feather_px, a.dens_pow, a.near_ramp_m)
             msg = {"i": i, "n": len(recs), "sha12": r.sha12, "s": round(time.time() - t1, 1),
                    **{k: geo.get(k) for k in ("H", "W", "observations", "conf_mean_seen", "t_gather_s", "t_photo_s", "t_irls_s", "gain_field", "exposure", "photo_rms", "skipped") if k in geo}}
         except Exception as e:  # keep going; the clip is retried on the next run

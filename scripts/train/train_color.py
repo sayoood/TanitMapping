@@ -2,10 +2,15 @@
 """Stage 1c: road-surface colour map.  Mode 1 learns, next to the semantic map, the true colour of every 0.1 m
 cell: road pixels kept, vehicles and other objects removed, gaps filled.
 
-  python scripts/train/train_color.py --run color_v1 --init runs/m1_v1/ckpt_best.pt --steps 12000
+  python scripts/train/train_color.py --run color_v2 --init runs/m1_v1/ckpt_best.pt --steps 12000 [--head 2]
 
 Starts from a trained Mode-1 checkpoint and adds the colour head (tanitmap/models/color.py).  Targets are the
-label-free de-occluded clip mosaics of scripts/data/build_colormap.py, restricted to road-surface cells.
+de-occluded clip mosaics of scripts/data/build_colormap.py, restricted to paved road cells (ROAD_SURFACE).
+Head 2 (default) adds two direct losses next to the colour loss:
+  gate     balanced BCE on the copy gate: copy where the relit camera pixel matches the target, fill in where
+           something else covers the road (vehicles, people, shadows, the smear of anything above the road)
+  relight  Cauchy loss of the relit camera pixel obs * exp(k) against the target, on every seen target cell, so the
+           gain field learns the headlight pattern and exposure even where the gate still fills in.
 The semantic loss is kept, so the semantic map is not forgotten.  Rig randomisation as in Mode 1; photometric
 jitter is applied identically to the images and the colour target (the target is the colour as this camera sees
 it), and only per sample, not per camera.
@@ -79,6 +84,27 @@ def photometric_shared(images: torch.Tensor, tgt: torch.Tensor, gen: torch.Gener
     return img, tf(tgt, (B, 1, 1, 1)).clamp(0, 1)
 
 
+def gate_loss(glog, obs, relit, tgt, w, lo: float, hi: float):
+    """Balanced BCE on the copy-gate logit: 1 where the relit pixel matches the target (mean abs RGB < lo), 0 where
+    it does not (> hi), ignored in between and where no camera sees the cell.  Returns the loss and the shares of
+    positive and negative cells among the seen target cells."""
+    v = (obs[:, 3:4] > 0.5) & (w > 0)
+    d = (relit.detach() - tgt).abs().mean(1, keepdim=True)
+    pos, neg = v & (d < lo), v & (d > hi)
+    bce = F.binary_cross_entropy_with_logits(glog.float(), pos.float(), reduction="none")
+    lp = (bce * w * pos).sum() / (w * pos).sum().clamp_min(1.0)
+    ln = (bce * w * neg).sum() / (w * neg).sum().clamp_min(1.0)
+    nv = v.float().sum().clamp_min(1.0)
+    return 0.5 * (lp + ln), pos.float().sum() / nv, neg.float().sum() / nv
+
+
+def relight_loss(relit, obs, tgt, w, scale: float = 0.1):
+    """Cauchy loss of the relit camera pixel against the target on the seen target cells (occluders are outliers)."""
+    v = (obs[:, 3:4] > 0.5).float() * w
+    r = (relit.float() - tgt).abs().mean(1, keepdim=True)
+    return (v * torch.log1p((r / scale) ** 2)).sum() / v.sum().clamp_min(1.0)
+
+
 def color_loss(pred, tgt, w, w_grad: float = 0.5) -> dict:
     """Charbonnier on the colour + L1 on horizontal/vertical colour gradients (keeps markings sharp), weighted."""
     pred = pred.float()
@@ -98,6 +124,7 @@ def val(model, loader, dev) -> dict:
     seg = SegAccumulator(device=dev)
     cm, cb = ColorAccumulator(dev), ColorAccumulator(dev)
     gate_sum, gate_n = 0.0, 0.0
+    road_in, road_w = 0.0, 0.0
     for b in loader:
         x = prepare(b, dev, train=False, prep=(model.cfg.extra or {}).get("prep"))
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -111,13 +138,22 @@ def val(model, loader, dev) -> dict:
         v = obs[:, 3:4]
         gate_sum += float((g * v).sum())
         gate_n += float(v.sum())
+        if "road" in out:                       # share of the target inside the predicted road mask
+            road_in += float((w * (crop_gt01(out["road"]) >= 0.5)).sum())
+            road_w += float(w.sum())
     s = seg.summary()
-    return {"mIoU": s["mIoU"], "color": cm.summary(), "baseline": cb.summary(), "gate_mean_seen": gate_sum / max(gate_n, 1)}
+    return {"mIoU": s["mIoU"], "color": cm.summary(), "baseline": cb.summary(), "gate_mean_seen": gate_sum / max(gate_n, 1),
+            "target_in_road_mask": road_in / road_w if road_w > 0 else None}
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--run", default="color_v1")
+    ap.add_argument("--run", default="color_v2")
+    ap.add_argument("--head", type=int, default=2, help="colour head version (tanitmap/models/color.py)")
+    ap.add_argument("--w-gate", type=float, default=0.5)
+    ap.add_argument("--w-relight", type=float, default=1.0)
+    ap.add_argument("--gate-lo", type=float, default=0.06, help="copy if the relit pixel is this close (0..1)")
+    ap.add_argument("--gate-hi", type=float, default=0.15, help="fill in if the relit pixel is this far")
     ap.add_argument("--init", default="runs/m1_v1/ckpt_best.pt")
     ap.add_argument("--steps", type=int, default=12000)
     ap.add_argument("--bs", type=int, default=8)
@@ -144,7 +180,7 @@ def main():
     sd = torch.load(paths.ROOT / args.init if not Path(args.init).is_absolute() else args.init,
                     map_location="cpu", weights_only=False)
     cfg = MapperConfig(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in sd["cfg"].items()})
-    cfg.pretrained, cfg.color = False, True
+    cfg.pretrained, cfg.color, cfg.color_head = False, True, args.head
     model = Mapper(cfg)
     missing, unexpected = model.load_state_dict(sd.get("ema", sd.get("model")), strict=False)
     assert all(k.startswith("color.") for k in missing) and not unexpected, (missing, unexpected)
@@ -194,6 +230,14 @@ def main():
             Ls = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw)
             Lc = color_loss(crop_gt01(out["rgb"]), tgt, w, args.w_grad)
             loss = Ls["loss"] + args.w_color * Lc["total"]
+            if args.head == 2:
+                obs01 = crop_gt01(out["obs"])
+                relit = crop_gt01(out["obs_relit"])
+                Lg, pos, neg = gate_loss(crop_gt01(out["gate_logit"]), obs01, relit, tgt, w, args.gate_lo, args.gate_hi)
+                Lr = relight_loss(relit, obs01, tgt, w)
+                loss = loss + args.w_gate * Lg + args.w_relight * Lr
+                for k, v in (("gate", Lg), ("relight", Lr), ("gate_pos", pos), ("gate_neg", neg)):
+                    agg[k] = agg.get(k, 0.0) + float(v)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

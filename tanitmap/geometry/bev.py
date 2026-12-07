@@ -17,6 +17,9 @@ N_CLASSES = 8           # codes 0..7
 NOT_SEEN = 255
 CLASS_NAMES = ["seen-no-class", "drivable", "lane-line", "crosswalk", "arrow-text", "non-drivable-edge",
                "hatched", "sidewalk-verge"]
+# the paved road surface: the cells the colour map covers.  Not 5 (non-drivable edge: kerbs, barriers) and not 7
+# (sidewalk / verge: beside rural roads and motorways mostly grass and vegetation, which is not flat).
+ROAD_SURFACE = (1, 2, 3, 4, 6)
 # display colours (RGB) matching the GT renderer legend
 CLASS_COLORS = [(70, 70, 70), (66, 114, 196), (255, 214, 0), (0, 210, 210), (255, 60, 220), (230, 30, 30),
                 (255, 140, 0), (90, 200, 90)]

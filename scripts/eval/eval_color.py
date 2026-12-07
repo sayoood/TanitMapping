@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Road-surface colour evaluation (TanitBench colour track).
 
-  python scripts/eval/eval_color.py --ckpt runs/color_v1/ckpt_best.pt --name color_v1 [--frame-stride 5] [--panels 8]
+  python scripts/eval/eval_color.py --ckpt runs/color_v2/ckpt_best.pt --name color_v2 [--frame-stride 5] [--panels 8]
 
 Variants (same frames, same targets):
   nominal       the recorded front camera
@@ -81,6 +81,10 @@ def panel(x, b, out, i, path: Path):
     tgt[w == 0] = (40, 40, 40)
     gate = (crop_gt01(out["gate"])[i, 0].float().clamp(0, 1) * 255).byte().cpu().numpy()
     gate = cv2.cvtColor(gate, cv2.COLOR_GRAY2RGB)
+    if "road" in out:                           # head 2: colour on the predicted paved road only
+        off = crop_gt01(out["road"])[i, 0].float().cpu().numpy() < 0.5
+        pred[off] = (40, 40, 40)
+        gate[off] = (40, 40, 40)
     maps = [disp(a) for a in (naive, pred, tgt, gate)]
     row = np.concatenate(maps, 1)
     s = row.shape[1] / img.shape[1]
@@ -92,6 +96,7 @@ def panel(x, b, out, i, path: Path):
 def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int) -> dict:
     cm, cb, seg = ColorAccumulator(dev), ColorAccumulator(dev), SegAccumulator(device=dev)
     gsum = gn = 0.0
+    road_in = road_w = 0.0
     t_model, frames, made = 0.0, 0, 0
     for b in loader:
         x = prepare_eval_rig(b, dev, spec, (model.cfg.extra or {}).get("prep"))
@@ -111,12 +116,16 @@ def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int) -> d
         v = obs[:, 3:4]
         gsum += float((crop_gt01(out["gate"]) * v).sum())
         gn += float(v.sum())
+        if "road" in out:
+            road_in += float((w * (crop_gt01(out["road"]) >= 0.5)).sum())
+            road_w += float(w.sum())
         if pdir is not None and made < n_panels:
             panel(x, b, out, 0, pdir / f"panel_{made:02d}.jpg")
             made += 1
     s = seg.summary()
     return {"model": cm.summary(), "baseline_realmap": cb.summary(), "mIoU": s["mIoU"], "frames": frames,
-            "gate_mean_seen": gsum / max(gn, 1.0), "model_ms_per_frame": 1000 * t_model / max(frames, 1)}
+            "gate_mean_seen": gsum / max(gn, 1.0), "model_ms_per_frame": 1000 * t_model / max(frames, 1),
+            "target_in_road_mask": road_in / road_w if road_w > 0 else None}
 
 
 def main():

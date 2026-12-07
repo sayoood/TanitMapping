@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from .. import paths
-from ..geometry.bev import FINE, BevGrid
+from ..geometry.bev import FINE, ROAD_SURFACE, BevGrid
 
 COLORMAP = paths.DATA / "colormap"
 
@@ -79,9 +79,10 @@ class ColorMosaic:
 
 def target_weight(conf: np.ndarray, dmax: np.ndarray, codes: np.ndarray) -> np.ndarray:
     """Training/evaluation weight of a colour target cell, uint8 0..255:
-    confidence x sharpness of the best view (1 at >= 1 image px per cell, sqrt below) x road surface
-    (label classes 1..7: drivable, markings, crosswalk, edge, hatched, sidewalk/verge; class 0 'seen, no map class'
-    covers buildings, vegetation and objects, whose ground-plane projection is not their colour)."""
+    confidence x sharpness of the best view (1 at >= 1 image px per cell, sqrt below) x paved road surface
+    (ROAD_SURFACE: drivable, lane line, crosswalk, arrow/text, hatched).  Not class 0 'seen, no map class'
+    (buildings, vegetation, objects), 5 (kerbs, barriers) or 7 (sidewalk / verge, mostly grass beside rural roads):
+    their ground-plane projection is not their colour."""
     sharp = np.sqrt(np.clip(dmax, 0.0, 1.0))
-    road = (codes >= 1) & (codes <= 7)
+    road = np.isin(codes, ROAD_SURFACE)
     return np.round(conf.astype(np.float32) * sharp * road).astype(np.uint8)

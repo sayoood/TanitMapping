@@ -77,3 +77,14 @@ the pipelines that run it.
 | Low | `bench_latency.py` always built the default configuration at 960 px | It builds the checkpoint's configuration at its own input size | Smoke run on a ConvNeXt-S / 0.2 m / 1.25x checkpoint |
 | Low | Edits written from Windows got CRLF line endings; bash refused the re-armed pipeline scripts | Files normalised to LF before syncing (the repository enforces LF) | Pipelines start; no CR in synced files |
 | Note | The 0.2 m level starts as an exact no-op (zero-initialised projection) and later changes only rows below about 40 m; deploy graphs (Mode 1, Mode 2) match the eager model exactly | -- | Unit check on the host |
+
+## Round 5: colour-map evidence videos (2026-12-07)
+
+The first colour-map videos showed implausible maps: smeared vegetation in the targets, and vehicle and tree
+smears in the model output.
+
+| Severity | Finding | Fix | Verified by |
+|---|---|---|---|
+| High | Colour targets took in every labelled cell, including sidewalk/verge and kerbs. Beside rural roads and motorways the verge class is grass and trees, which are not flat: their ground-plane projection is a smear along the viewing rays, and it made up most of the targets | Mosaics (version cm3) gather observations only on paved-road cells (`ROAD_SURFACE`: drivable, lane line, crosswalk, arrow/text, hatched) of each frame's label, dilated by 0.3 m. Training and evaluation weight only these classes | Old/new target panels of the three video clips (day/night, motorway, city, rural) |
+| High | Targets tiled into one band per frame (sawtooth wedges off the road): each cell took its colour from its nearest view, which ends abruptly at the hood and the image border | Every view's weight rises over the first 5 m of visible ground and 24 px from the image border; every 10 Hz frame is used; the robust fit anneals the Cauchy scale from 4 sigma, starting from the weighted mean instead of the nearest view | Zoomed target panels: no bands, markings kept. A flatter density weight removed the bands too but blurred the markings and was rejected |
+| High | The colour model copied the camera's ground-plane smear of vehicles and roadside objects and never masked non-road. Two causes: cells without a target got no loss, and the targets are radiometrically normalised while the camera pixel is not, so at night the gate learned to distrust the well-lit near road | `ColorHead2`: a learned smooth gain relights the observation before the copy, the copy gate is supervised (copy where the relit pixel matches the target, fill in where it does not), a dilated 0.4 m context branch sees whole vehicle smears, and the output carries the semantic head's paved-road probability; viewers show colour on the predicted road only | Smoke training, evaluation and video render; full run pending |

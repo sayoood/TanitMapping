@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Colour-map video of one clip: the road-surface colour model against the classic real map (1920 x 1080, H.264).
 
-  python scripts/viz/render_color_video.py --clip <sha12> [--ckpt runs/color_v1/ckpt_best.pt] [--fps 10]
+  python scripts/viz/render_color_video.py --clip <sha12> [--ckpt runs/color_v2/ckpt_best.pt] [--fps 10]
 
 Runs the colour checkpoint on every frame of the clip (recorded front camera, as the 'nominal' variant of
 scripts/eval/eval_color.py) and scores each frame against the de-occluded colour target with tanitmap.eval.color.
@@ -9,8 +9,10 @@ Layout
   top     front camera | per-frame colour error (L1, grey levels) of the model and of the real map, on all target
           cells and on target cells covered by something else right now (occluded), with the time cursor
   bottom  bird's-eye views, forward up, ego at the bottom centre, 100 m ahead x 60 m wide:
-          real map (current frame on the ground, gaps = mean colour) | colour model | target (whole-clip mosaic) |
-          model error against the target | where the model takes the camera pixel (white) or fills in (black)
+          real map (current frame on the ground, gaps = mean colour) | colour model | target (whole-clip mosaic of
+          the paved road) | model error against the target | where the model takes the camera pixel (white) or
+          fills in (black).  With a head-2 checkpoint the model and trust panels show the predicted paved road
+          only; the real map is shown as it is.
 Writes media/videos/<sha12>__color__<name>.mp4 (git-ignored: derived from licensed data).
 """
 from __future__ import annotations
@@ -94,6 +96,7 @@ def run_clip(model, rec, dev, batch: int) -> list[dict]:
         tgt = b["rgb_t"].to(dev).float() / 255
         w = b["rgb_w"].to(dev).float()[:, None] / 255
         gate = crop_gt01(out["gate"]).float()
+        road = crop_gt01(out["road"]).float() if "road" in out else None
         for i in range(pred.shape[0]):
             acc = {}
             for k, p in (("model", pred[i:i + 1]), ("real", naive[i:i + 1])):
@@ -106,11 +109,17 @@ def run_clip(model, rec, dev, batch: int) -> list[dict]:
             w_d = cv2.resize(np.ascontiguousarray(w_np[::-1, ::-1]), (PW, PH), interpolation=cv2.INTER_NEAREST)
             tgt_show = t_d.copy()
             tgt_show[w_d == 0] = NO_TARGET
-            g = disp((gate[i, 0].clamp(0, 1) * 255).round().byte().cpu().numpy())
+            g = cv2.cvtColor(disp((gate[i, 0].clamp(0, 1) * 255).round().byte().cpu().numpy()), cv2.COLOR_GRAY2RGB)
+            err = error_map(p_d, t_d, w_d)         # the metric's view: the full prediction on the target cells
+            if road is not None:                   # colour on the predicted paved road only
+                off = disp((road[i, 0].clamp(0, 1) * 255).round().byte().cpu().numpy()) < 128
+                p_d, g = p_d.copy(), g.copy()
+                p_d[off] = NO_TARGET
+                g[off] = NO_TARGET
             out_frames.append({
                 "t": int(b["t"][i]),
                 "real": disp(to_u8(naive[i])), "model": p_d, "target": tgt_show,
-                "error": error_map(p_d, t_d, w_d), "gate": cv2.cvtColor(g, cv2.COLOR_GRAY2RGB),
+                "error": err, "gate": g,
                 "L1": {k: acc[k]["all"]["L1"] for k in acc},
                 "L1_occ": {k: acc[k]["occluded"]["L1"] for k in acc},
             })
@@ -169,11 +178,11 @@ def legend(w: int, h: int) -> np.ndarray:
         cv2.line(p, (bx + 24, y), (bx + 30, y), INK2, 1)
         text(p, f"{v}{'+' if v == 64 else ''} grey levels", (bx + 36, y + 5), 0.42, INK2)
     p[by + bh + 18:by + bh + 34, bx:bx + 24] = NO_TARGET
-    text(p, "no colour target", (bx + 36, by + bh + 31), 0.42, INK2)
+    text(p, "not road / no target", (bx + 36, by + bh + 31), 0.42, INK2)
     lines = ["Model trust map:", "white = camera pixel kept,", "black = filled in by the model", "",
              "Maps: 100 m ahead x 60 m wide,", "forward up, car at bottom centre.", "",
-             "Target: road colour of each cell", "from the whole clip, with cars",
-             "and shadows removed."]
+             "Target: paved-road colour of each", "cell from the whole clip: cars and",
+             "shadows removed, lighting evened out."]
     for k, s in enumerate(lines):
         text(p, s, (10, by + bh + 70 + 20 * k), 0.42, INK if s.endswith(":") else INK2)
     return p
@@ -182,7 +191,7 @@ def legend(w: int, h: int) -> np.ndarray:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--clip", required=True)
-    ap.add_argument("--ckpt", default="runs/color_v1/ckpt_best.pt")
+    ap.add_argument("--ckpt", default="runs/color_v2/ckpt_best.pt")
     ap.add_argument("--fps", type=int, default=10)
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--batch", type=int, default=4)
