@@ -3,6 +3,7 @@
 cell: road pixels kept, vehicles and other objects removed, gaps filled.
 
   python scripts/train/train_color.py --run color_v3 --init runs/m1_v1/ckpt_best.pt --steps 12000 [--head 2]
+  python scripts/train/train_color.py --run color_v4 --init runs/color_v3/ckpt_best.pt --head 3   (v4: from v3)
 
 Starts from a trained Mode-1 checkpoint and adds the colour head (tanitmap/models/color.py).  Targets are the
 de-occluded clip mosaics of scripts/data/build_colormap.py, restricted to paved road cells (ROAD_SURFACE) connected
@@ -15,6 +16,9 @@ Head 2 (default) adds two direct losses next to the colour loss:
            mismatches, which taught color_v2 to fill in (blur) lane lines it could have copied.
   relight  Cauchy loss of the relit camera pixel obs * exp(k) against the target, on every seen target cell, so the
            gain field learns the headlight pattern and exposure even where the gate still fills in.
+Head 3 (color_v4) relights with the gain of the plain road around each cell and copies guarded road paint
+(tanitmap/models/color.py, ColorHead2 docstring); beyond --far-m the gate match tolerates --gate-shift-far cells
+(the ground-plane projection error grows with range).
 The semantic loss is kept, so the semantic map is not forgotten.  Rig randomisation as in Mode 1; photometric
 jitter is applied identically to the images and the colour target (the target is the colour as this camera sees
 it), and only per sample, not per camera.
@@ -102,12 +106,16 @@ def shift_min_diff(a, tgt, k: int):
     return d
 
 
-def gate_loss(glog, obs, relit, tgt, w, lo: float, hi: float, shift: int = 1):
+def gate_loss(glog, obs, relit, tgt, w, lo: float, hi: float, shift: int = 1, shift_far: int = 0, far_row: int = 300):
     """Balanced BCE on the copy-gate logit: 1 where the relit pixel matches the target (mean abs RGB < lo, best over
     target shifts of up to `shift` cells), 0 where it does not (> hi), ignored in between and where no camera sees
     the cell.  Returns the loss and the shares of positive and negative cells among the seen target cells."""
     v = (obs[:, 3:4] > 0.5) & (w > 0)
     d = shift_min_diff(relit.detach().float(), tgt, shift)
+    if shift_far > shift:                       # rows are 0.1 m of range: far_row = 300 is 30 m
+        d = d.clone()
+        d[..., far_row:, :] = torch.minimum(d[..., far_row:, :], shift_min_diff(
+            relit.detach().float()[..., far_row:, :], tgt[..., far_row:, :], shift_far))
     pos, neg = v & (d < lo), v & (d > hi)
     bce = F.binary_cross_entropy_with_logits(glog.float(), pos.float(), reduction="none")
     lp = (bce * w * pos).sum() / (w * pos).sum().clamp_min(1.0)
@@ -177,6 +185,8 @@ def main():
     ap.add_argument("--gate-lo", type=float, default=0.06, help="copy if the relit pixel is this close (0..1)")
     ap.add_argument("--gate-hi", type=float, default=0.15, help="fill in if the relit pixel is this far")
     ap.add_argument("--gate-shift", type=int, default=1, help="gate match over target shifts up to this (cells)")
+    ap.add_argument("--gate-shift-far", type=int, default=0, help="... and up to this beyond --far-m (0: off)")
+    ap.add_argument("--far-m", type=float, default=30.0)
     ap.add_argument("--w-mark", type=float, default=4.0, help="colour-loss weight of road-paint cells (v2: 1)")
     ap.add_argument("--init", default="runs/m1_v1/ckpt_best.pt")
     ap.add_argument("--steps", type=int, default=12000)
@@ -255,11 +265,11 @@ def main():
             wl = w * (1 + (args.w_mark - 1) * paint_mask(x["codes"]).unsqueeze(1).float()) if args.w_mark != 1 else w
             Lc = color_loss(crop_gt01(out["rgb"]), tgt, wl, args.w_grad)
             loss = Ls["loss"] + args.w_color * Lc["total"]
-            if args.head == 2:
+            if args.head >= 2:
                 obs01 = crop_gt01(out["obs"])
                 relit = crop_gt01(out["obs_relit"])
                 Lg, pos, neg = gate_loss(crop_gt01(out["gate_logit"]), obs01, relit, tgt, w, args.gate_lo, args.gate_hi,
-                                         args.gate_shift)
+                                         args.gate_shift, args.gate_shift_far, int(args.far_m * 10))
                 Lr = relight_loss(relit, obs01, tgt, w)
                 loss = loss + args.w_gate * Lg + args.w_relight * Lr
                 for k, v in (("gate", Lg), ("relight", Lr), ("gate_pos", pos), ("gate_neg", neg)):

@@ -59,7 +59,8 @@ class MapperConfig:
     height4: tuple = (-0.5, 0.0, 0.5)              # they equal the angular ones at 28.6 m range
     jfe: bool = True                # Jacobian Footprint Encoding in the descriptor and the coverage descriptors
     color: bool = False             # road-surface colour head (tanitmap/models/color.py): rgb on a 0.1 m grid
-    color_head: int = 1             # 1: ColorHead (color_v1), 2: ColorHead2 (relit copy, supervised gate, road mask)
+    color_head: int = 1             # 1: ColorHead (color_v1), 2: ColorHead2 (relit copy, supervised gate, road mask),
+                                    # 3: ColorHead2 with the asphalt-smoothed relight and the guarded paint copy
     near02: float = 0.0             # > 0: also lift stride-4 features to the 0.2 m grid for x < near02 m (lane
                                     # markings are ~0.15 m wide; near range is where cameras resolve them)
     extra: dict = field(default_factory=dict)
@@ -80,7 +81,8 @@ class Mapper(nn.Module):
         self.bev = BEVNet(cfg.c4, cfg.c8, cfg.dims, cfg.depths, cfg.t_blocks, (GRID04.H, GRID04.W), 32, cfg.n_classes,
                           c02=cfg.c4 if cfg.near02 > 0 else 0)
         if cfg.color:
-            self.color = ColorHead2(cfg.dims[0]) if cfg.color_head == 2 else ColorHead(cfg.dims[0])
+            self.color = (ColorHead2(cfg.dims[0], smooth_k=15, copy_paint=True) if cfg.color_head == 3 else
+                          ColorHead2(cfg.dims[0]) if cfg.color_head == 2 else ColorHead(cfg.dims[0]))
         if cfg.freeze_stages > 0 and not self.backbone.is_vit:
             frozen = ("embeddings",) + tuple(f"stages.{i}." for i in range(cfg.freeze_stages))
             for n, p in self.backbone.m.named_parameters():
@@ -156,7 +158,7 @@ class Mapper(nn.Module):
         if self.cfg.color:
             ov = pix_valid if obs_valid is None else (obs_valid if pix_valid is None else pix_valid * obs_valid)
             out["obs"] = observe(images, geo["g01"], ov)
-            if self.cfg.color_head == 2:
+            if self.cfg.color_head >= 2:
                 out.update(self.color(out["feat04"], out["obs"], out["logits"], out["cov_logit"]))
             else:
                 out.update(self.color(out["feat04"], out["obs"]))

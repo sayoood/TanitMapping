@@ -100,10 +100,19 @@ class ColorHead2(nn.Module):
       * the road surface: P(paved road) from the semantic head (detached) is an input, and it is returned as
         out["road"] (P(ROAD_SURFACE classes); not times P(seen): the map is gap-free, so road the labels never
         saw still gets a colour), so consumers show colour on the road only.
-    rgb = g * obs * exp(k) + (1 - g) * c."""
+    rgb = g * obs * exp(k) + (1 - g) * c.
+    Head 3 (MapperConfig.color_head = 3, same parameters; color_v4) adds two fixed operations for failures seen in v3:
+      * smooth_k: the gain applied to a cell is k averaged over the smooth_k x smooth_k plain-road cells around it
+        (P(paint) < 0.1).  v3 learned to darken bright 0.1 m lines with its 0.4 m gain and erased lane markings at
+        range; the lighting of a line is that of the asphalt around it.
+      * copy_paint: the gate is raised to the guarded paint copy (paint_copy): the camera pixel is taken as road
+        paint where the semantic head predicts paint, the pixel is brighter than the generated colour and the road
+        around agrees (no vehicle there)."""
 
-    def __init__(self, c_in: int = 64, c_ctx: int = 64, c_up: int = 16, c: int = 32, n_sem: int = 9):
+    def __init__(self, c_in: int = 64, c_ctx: int = 64, c_up: int = 16, c: int = 32, n_sem: int = 9,
+                 smooth_k: int = 0, copy_paint: bool = False, copy_guard: float = 0.08):
         super().__init__()
+        self.smooth_k, self.copy_paint, self.copy_guard = smooth_k, copy_paint, copy_guard
         self.ctx = nn.Sequential(nn.Conv2d(c_in + 4 + 2, c_ctx, 3, padding=1), nn.GELU(),
                                  nn.Conv2d(c_ctx, c_ctx, 3, padding=2, dilation=2), nn.GELU(),
                                  nn.Conv2d(c_ctx, c_ctx, 3, padding=4, dilation=4), nn.GELU())
@@ -127,15 +136,24 @@ class ColorHead2(nn.Module):
         ctx = self.ctx(torch.cat([feat04, o4.to(dt), yy.to(dt), xx.to(dt)], 1))
         k = F.interpolate(self.gain(ctx).float().clamp(-2, 2), scale_factor=4, mode="bilinear", align_corners=False)
         valid = o[:, 3:4]
+        paint = sem01[:, list(PAINT)].sum(1, keepdim=True)
+        if self.smooth_k:                       # the gain of the plain road around, not of the line itself
+            m = valid * (paint < 0.1).float()
+            kk = self.smooth_k
+            num = F.avg_pool2d(k * m, kk, 1, kk // 2, count_include_pad=False)
+            den = F.avg_pool2d(m, kk, 1, kk // 2, count_include_pad=False)
+            k = torch.where(den > 1e-3, num / den.clamp_min(1e-3), k)
         oc = (o[:, :3] * torch.exp(k)).clamp(0, 1) * valid
         f = F.pixel_shuffle(self.up(ctx), 4)
         y = self.body(torch.cat([f, o.to(f.dtype), oc.to(f.dtype), sem01.to(f.dtype)], 1)).float()
         glog = y[:, 3:4]
         gate = torch.sigmoid(glog) * valid
         fill = torch.sigmoid(y[:, :3])
+        if self.copy_paint:                     # guarded paint copy (fixed rule, no gradient through it)
+            pc = paint_copy({"obs": o, "fill": fill.detach(), "paint": paint}, oc.detach(), self.copy_guard)
+            gate = torch.maximum(gate, pc.detach())
         rgb = gate * oc + (1 - gate) * fill
         road = sem01[:, list(ROAD_SURFACE)].sum(1, keepdim=True)
-        paint = sem01[:, list(PAINT)].sum(1, keepdim=True)
         return {"rgb": rgb, "gate": gate, "gate_logit": glog, "obs_relit": oc, "fill": fill, "road": road,
                 "paint": paint}
 
