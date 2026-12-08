@@ -36,7 +36,8 @@ from ..geometry.bev import N_CLASSES, NOT_SEEN, se2_from_se3, warp_bev, BevGrid
 from ..mapping.aggregator import AggConfig, WorldAggregator
 from ..models.mapper import GT_COLS02, GT_ROWS02, Mapper, MapperConfig, crop_gt
 from ..models.temporal import TemporalMapper, se2
-from .metrics import MAP_CLASSES, SegAccumulator, upsample_to_fine
+from .behind import BEHIND, BehindScorer, behind_codes, load_worldmap
+from .metrics import MAP_CLASSES, SegAccumulator, ThinF1Accumulator, upsample_to_fine
 from .suites import SUITES
 
 WIN02 = BevGrid(0.2, 0.0, 100.0, 30.0)
@@ -214,6 +215,9 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
             key = vname if len(noise_levels) == 1 else f"{vname}@noise{noise}"
             acc = {m: SegAccumulator(device=dev) for m in modes}
             acc_img = {m: SegAccumulator(device=dev) for m in modes}                 # imagination cells only
+            thin = {m: ThinF1Accumulator(device=dev) for m in modes}                 # thin classes, tolerance F1
+            beh = {m: BehindScorer(dev) for m in modes if m in ("m2", "m3")}        # the road behind the car
+            beh_xy = BEHIND.centers(dev, torch.float32)
             tc = {m: TCAccumulator() for m in modes}
             tc_gt = TCAccumulator()
             pose = {m: PoseAccumulator() for m in modes if m in ("m2", "m3")}
@@ -274,6 +278,7 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                             timing["m1"] += dtm
                             pf = upsample_to_fine(prob)
                             acc["m1"].add(pf, codes)
+                            thin["m1"].add(pf, codes)
                             clip_acc["m1"].add(pf, codes)
                             _add_imagination(acc_img["m1"], pf, codes, cov)
                             seq["m1"].append(prob.half())
@@ -312,6 +317,7 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                             pr = torch.softmax(crop_gt(o2["logits"]).float(), 1)
                             pf = upsample_to_fine(pr)
                             acc["m2"].add(pf, codes[i:i + 1])
+                            thin["m2"].add(pf, codes[i:i + 1])
                             clip_acc["m2"].add(pf, codes[i:i + 1])
                             _add_imagination(acc_img["m2"], pf, codes[i:i + 1], cov[i:i + 1])
                             seq["m2"].append(pr.half())
@@ -320,27 +326,41 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                 P_all = torch.cat(poses).to(dev)
                 T_true = se2_from_se3(P_all)
                 T_raw = T_raw_clip
+                wm = load_worldmap(rec.clip_id, dev) if beh else None      # GT of the road behind the car
                 if "m2" in modes and len(T_cor2) == T_true.shape[0]:
                     Tc2 = torch.stack(T_cor2)
                     pose["m2"].add_ate(
                         float((T_raw[:, :2, 2] - T_true[:, :2, 2]).norm(dim=-1).pow(2).mean().sqrt()),
                         float((Tc2[:, :2, 2] - T_true[:, :2, 2]).norm(dim=-1).pow(2).mean().sqrt()))
+                    if wm is not None:          # Mode 2 behind the car: its outputs kept in a trail canvas
+                        trail = WorldAggregator(device=dev, cfg=AggConfig(register=False, out_tau=0.0))
+                        for t in range(len(seq["m2"])):
+                            trail.update(seq["m2"][t][0].float(), Tc2[t])
+                            pb, Wb = trail.readout_xy(Tc2[t], beh_xy)
+                            beh["m2"].add(pb, Wb, behind_codes(wm, T_true[t]))
                 # ---- Mode 3 over the clip (sequential), with the same noisy odometry
                 if "m3" in modes:
                     probs = torch.cat(seq.pop("_m1prob"))
                     out3, Tcs = [], []
-                    t0 = time.time()
+                    t0, t_beh = time.time(), 0.0
                     for t in range(probs.shape[0]):
                         fused, W, Tc = agg.update(probs[t].float(), T_raw[t])
                         out3.append(fused.half())
                         Tcs.append(Tc)
+                        if wm is not None:      # scoring behind the car is not part of Mode 3's time
+                            torch.cuda.synchronize()
+                            tb = time.time()
+                            pb, Wb = agg.readout_xy(Tc, beh_xy, near=False)
+                            beh["m3"].add(pb, Wb, behind_codes(wm, T_true[t]))
+                            torch.cuda.synchronize()
+                            t_beh += time.time() - tb
                         if t > 0:
                             rel_t = torch.linalg.inv(T_true[t]) @ T_true[t - 1]
                             rel_r = torch.linalg.inv(T_raw[t]) @ T_raw[t - 1]
                             rel_c = torch.linalg.inv(Tc) @ Tcs[t - 1]
                             pose["m3"].add_step(rel_t, rel_r, rel_c)
                     torch.cuda.synchronize()
-                    timing["m3"] += time.time() - t0
+                    timing["m3"] += time.time() - t0 - t_beh
                     Tc_all = torch.stack(Tcs)
                     ate_raw = float((T_raw[:, :2, 2] - T_true[:, :2, 2]).norm(dim=-1).pow(2).mean().sqrt())
                     ate_cor = float((Tc_all[:, :2, 2] - T_true[:, :2, 2]).norm(dim=-1).pow(2).mean().sqrt())
@@ -351,6 +371,7 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                     for k in range(0, len(out3), 16):
                         pf = upsample_to_fine(torch.stack([o.float() for o in out3[k:k + 16]]))
                         acc["m3"].add(pf, codes_all[k:k + 16])
+                        thin["m3"].add(pf, codes_all[k:k + 16])
                         clip_acc["m3"].add(pf, codes_all[k:k + 16])
                         _add_imagination(acc_img["m3"], pf, codes_all[k:k + 16], cov_all[k:k + 16])
                 # ---- temporal consistency (consecutive frames at the suite's frame stride)
@@ -381,6 +402,9 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                 s = acc[m].summary()
                 s["imagination"] = {"mIoU": acc_img[m].summary()["mIoU"], "cells": acc_img[m].n}
                 s["temporal"] = tc[m].summary()
+                s["thin_f1"] = thin[m].summary()
+                if m in beh and beh[m].seg.frames:
+                    s["behind"] = beh[m].summary()
                 if m in pose:
                     s["ego_motion"] = pose[m].summary()
                 s["time_per_frame_ms"] = 1e3 * timing[m] / max(1, n_frames)

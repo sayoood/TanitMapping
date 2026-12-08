@@ -123,6 +123,52 @@ class SegAccumulator:
         return out
 
 
+THIN_CLASSES = (2, 3, 4, 5, 6)   # lane line, crosswalk, arrow/text, non-drivable edge, hatched
+
+
+class ThinF1Accumulator:
+    """Tolerance F1 of the thin and small classes at 0.1 m.  A predicted cell of class k is correct if a GT cell of k
+    lies within tol (square neighbourhood); a GT cell of k is found if a predicted cell of k lies within tol.  IoU
+    counts a 0.15 m line drawn one cell beside its true position as a total miss although the line is usable;
+    tol 0 is per-cell precision and recall."""
+
+    def __init__(self, classes=THIN_CLASSES, tols=(0.0, 0.2, 0.4), res: float = 0.1, device="cuda"):
+        self.classes, self.tols = tuple(classes), tuple(tols)
+        self.rad = [int(round(t / res)) for t in self.tols]
+        self.s = torch.zeros(len(self.classes), len(self.tols), 4, dtype=torch.float64, device=device)
+
+    @torch.no_grad()
+    def add(self, prob_fine: torch.Tensor, codes: torch.Tensor):
+        """prob_fine (B, C, H, W) probabilities at 0.1 m; codes (B, H, W) uint8."""
+        pred = prob_fine.argmax(1)
+        c = codes.long()
+        seen = c != NOT_SEEN
+        for i, k in enumerate(self.classes):
+            g = ((c == k) & seen).float()[:, None]
+            p = ((pred == k) & seen).float()[:, None]
+            for j, r in enumerate(self.rad):
+                gd = F.max_pool2d(g, 2 * r + 1, 1, r) if r else g
+                pd = F.max_pool2d(p, 2 * r + 1, 1, r) if r else p
+                self.s[i, j, 0] += (p * gd).sum().double()
+                self.s[i, j, 1] += p.sum().double()
+                self.s[i, j, 2] += (g * pd).sum().double()
+                self.s[i, j, 3] += g.sum().double()
+
+    def merge(self, o: "ThinF1Accumulator"):
+        self.s += o.s
+
+    def summary(self) -> dict:
+        out = {}
+        for i, k in enumerate(self.classes):
+            d = {}
+            for j, t in enumerate(self.tols):
+                tp_p, n_p, tp_g, n_g = (float(v) for v in self.s[i, j])
+                pr, rc = tp_p / max(n_p, 1.0), tp_g / max(n_g, 1.0)
+                d[f"{t:.1f}m"] = {"precision": pr, "recall": rc, "f1": 2 * pr * rc / max(pr + rc, 1e-9)}
+            out[CLASS_NAMES[k]] = d
+        return out
+
+
 def iou_table(summary: dict) -> str:
     keys = CLASS_NAMES
     head = "| mIoU | " + " | ".join(keys) + " |"

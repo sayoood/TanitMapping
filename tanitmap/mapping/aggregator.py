@@ -15,7 +15,9 @@ resampling error accumulates.  Per frame t:
                     A_c += w * log p_c,   W += w,   map = softmax(A / W)
                 w = reliability(range) * confidence^2, reliability = exp(-x / 35 m): a cell is dominated by its
                 closest, sharpest observations, which is where a monocular mapper is most accurate
-  3. read out   the ego window (x 0..100, y -30..30) at 0.2 m is sampled back from the canvas
+  3. read out   the ego window (x 0..100, y -30..30) at 0.2 m is sampled back from a second, near canvas fused
+                with reliability exp(-x / 5 m) (AggConfig.out_tau): ahead of the car each cell is decided by its
+                nearest views.  Any other window, e.g. behind the car, can be read with readout_xy
 
 Normalised pooling stays calibrated under the strong correlation of consecutive frames, where summing
 log-likelihoods (independent-evidence Bayes) would become over-confident within a second.
@@ -54,6 +56,12 @@ class AggConfig:
     reg_sig_r: float = 0.5      # degrees
     reg_margin: float = 0.0     # accept a correction only if it beats the odometry pose by this score margin
     reg_lon: bool = False       # also search along the driving direction (unobservable on most roads)
+    # near canvas: > 0 fuses a second canvas with reliability exp(-x / out_tau); the ego window ahead is read from
+    # it, while registration and the read-out behind the car keep the range_tau canvas.  Ahead, a short scale lets
+    # each cell be decided by its nearest views, which keeps thin lines: averaging the farther, coarser views washed
+    # lane lines out, and a short range_tau alone starved the yaw registration of long-range support.  Behind the
+    # car every cell was seen up close already, and averaging more of those views is better (docs/REVIEW.md)
+    out_tau: float = 5.0
 
 
 class WorldAggregator:
@@ -67,6 +75,9 @@ class WorldAggregator:
         x = WIN.centers(device, torch.float32)
         self.win_xy = x                                            # (500, 300, 2) rig xy
         self.rel = torch.exp(-x[..., 0] / cfg.range_tau)           # (500, 300)
+        if cfg.out_tau > 0:                                        # separate output canvas
+            self.Ao, self.Wo = torch.zeros_like(self.A), torch.zeros_like(self.W)
+            self.rel_o = torch.exp(-x[..., 0] / cfg.out_tau)
         if cfg.reg_lag > 0:                                        # lagged registration canvas
             self.Ar, self.Wr = torch.zeros_like(self.A), torch.zeros_like(self.W)
             self.queue: deque = deque()
@@ -96,6 +107,9 @@ class WorldAggregator:
             if self.cfg.reg_lag > 0:
                 self.Ar = _shift(self.Ar, -int(shift[1]), -int(shift[0]))
                 self.Wr = _shift(self.Wr, -int(shift[1]), -int(shift[0]))
+            if self.cfg.out_tau > 0:
+                self.Ao = _shift(self.Ao, -int(shift[1]), -int(shift[0]))
+                self.Wo = _shift(self.Wo, -int(shift[1]), -int(shift[0]))
             self.origin = self.origin + shift.double() * r
 
     def _canvas_grid(self, T_world_rig: torch.Tensor, xy_rig: torch.Tensor) -> torch.Tensor:
@@ -110,9 +124,17 @@ class WorldAggregator:
         return torch.stack([gx, gy], -1)
 
     def readout(self, T_world_rig: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        g = self._canvas_grid(T_world_rig, self.win_xy)[None]
-        A = F.grid_sample(self.A[None], g, mode="bilinear", align_corners=False)[0]
-        W = F.grid_sample(self.W[None], g, mode="bilinear", align_corners=False)[0]
+        return self.readout_xy(T_world_rig, self.win_xy)
+
+    def readout_xy(self, T_world_rig: torch.Tensor, xy_rig: torch.Tensor,
+                   near: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused probabilities (C, H, W) and evidence weight (1, H, W) at rig-frame points xy_rig (H, W, 2).  The
+        canvas keeps what the car has passed, so the points may lie behind the car; read those with near=False
+        (the range_tau canvas)."""
+        A_c, W_c = (self.Ao, self.Wo) if (near and self.cfg.out_tau > 0) else (self.A, self.W)
+        g = self._canvas_grid(T_world_rig, xy_rig)[None]
+        A = F.grid_sample(A_c[None], g, mode="bilinear", align_corners=False)[0]
+        W = F.grid_sample(W_c[None], g, mode="bilinear", align_corners=False)[0]
         prob = torch.softmax(A / W.clamp_min(self.cfg.eps), 0)
         return prob, W
 
@@ -186,6 +208,8 @@ class WorldAggregator:
             T = T @ d
             self.corr = T @ torch.linalg.inv(T_world_rig_odo.double())
         self._splat(self.A, self.W, prob, w, T)
+        if cfg.out_tau > 0:
+            self._splat(self.Ao, self.Wo, prob, self.rel_o * conf ** cfg.conf_pow, T)
         if cfg.reg_lag > 0:
             self.queue.append((prob, w, T))
             if len(self.queue) > cfg.reg_lag:
