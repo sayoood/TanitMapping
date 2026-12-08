@@ -92,6 +92,59 @@ def photometric_shared(images: torch.Tensor, tgt: torch.Tensor, gen: torch.Gener
     return img, tf(tgt, (B, 1, 1, 1)).clamp(0, 1)
 
 
+def paste_occluders(images: torch.Tensor, gen: torch.Generator, p: float = 0.5, n_max: int = 3,
+                    valid: torch.Tensor | None = None) -> torch.Tensor:
+    """Synthetic occluders (colour v4): with probability p per sample, paste 1..n_max boxes into a camera image, each
+    with its bottom edge on the road: a crop of another image of the batch (vehicles, buildings, vegetation) or a
+    shaded flat colour (a car body), half of them with a darker band below (its shadow).  The colour target is not
+    changed, so under a box the copy gate must close and the generated colour must reproduce the road.  Without it
+    the generated colour learned to reproduce what the camera shows: under real vehicles it was barely better than
+    copying the vehicle (the smears in the colour videos).  valid (B, N, 1, H, W): pixels that may be observed (not
+    the ego body, inside a virtual camera's source image); a box stands on the lowest valid row or above it."""
+    B, N, _, H, W = images.shape
+    out = images.clone()
+    dev, dt = images.device, images.dtype
+    r = lambda: float(torch.rand(1, generator=gen))
+    ramp = torch.linspace(1.0, 0.55, H, device=dev, dtype=dt).view(1, H, 1)
+    for b in range(B):
+        if r() > p:
+            continue
+        for _ in range(1 + int(r() * n_max)):
+            n = min(N - 1, int(r() * N))
+            xc = int(W * r())
+            ymax = H - 1
+            if valid is not None:                                # lowest valid row of the column (above the bonnet)
+                rows = (valid[b, n, 0, :, xc] > 0.5).nonzero()
+                if len(rows) == 0:
+                    continue
+                ymax = int(rows.max())
+            y_lo = int(0.18 * H)
+            if ymax <= y_lo + 4:
+                continue
+            y1 = y_lo + int((ymax - y_lo) * r() ** 0.7)          # the nearer the box, the larger it is in the image
+            h = max(4, int((y1 - 0.12 * H) * (0.4 + 0.8 * r())))
+            w = max(4, min(W - 1, int(h * (0.8 + 1.7 * r()))))
+            y0 = max(0, y1 - h)
+            hh = y1 - y0
+            if hh < 2:
+                continue
+            x0 = min(max(0, xc - w // 2), W - w)
+            if r() < 0.5:                                        # a crop of another image
+                sb, sn = min(B - 1, int(r() * B)), min(N - 1, int(r() * N))
+                sy, sx = int((H - hh) * r()), int((W - w) * r())
+                patch = images[sb, sn, :, sy:sy + hh, sx:sx + w]
+            else:                                                # a car body: flat colour, darker towards the bottom
+                col = torch.rand(3, generator=gen).to(dev, dt)
+                if r() < 0.5:                                    # most cars are grey, white or black
+                    col = col.mean().expand(3) * (0.1 + 1.6 * r())
+                patch = (col.view(3, 1, 1) * ramp[:, y0:y1] * (0.9 + 0.2 * torch.rand(1, hh, w, generator=gen).to(dev, dt)))
+            out[b, n, :, y0:y1, x0:x0 + w] = patch.clamp(0, 1)
+            if r() < 0.5:                                        # shadow band below the box
+                s1 = min(H, y1 + max(1, int(H * 0.05 * r())))
+                out[b, n, :, y1:s1, x0:x0 + w] *= 0.35 + 0.4 * r()
+    return out
+
+
 def shift_min_diff(a, tgt, k: int):
     """Per cell min over target shifts |dy|, |dx| <= k of the mean abs RGB difference (B, 1, H, W)."""
     d = (a - tgt).abs().mean(1, keepdim=True)
@@ -187,6 +240,9 @@ def main():
     ap.add_argument("--gate-shift", type=int, default=1, help="gate match over target shifts up to this (cells)")
     ap.add_argument("--gate-shift-far", type=int, default=0, help="... and up to this beyond --far-m (0: off)")
     ap.add_argument("--far-m", type=float, default=30.0)
+    ap.add_argument("--occluders", type=float, default=0.0, help="share of samples with synthetic occluders (v4: 0.5)")
+    ap.add_argument("--occ-max", type=int, default=3, help="up to this many occluders per sample")
+    ap.add_argument("--dump-aug", default="", help="write the first augmented batch as JPEGs to this directory")
     ap.add_argument("--w-mark", type=float, default=4.0, help="colour-loss weight of road-paint cells (v2: 1)")
     ap.add_argument("--init", default="runs/m1_v1/ckpt_best.pt")
     ap.add_argument("--steps", type=int, default=12000)
@@ -259,6 +315,16 @@ def main():
             x = prepare(b, dev, train=True, aug=aug, gen=gen, prep=(model.cfg.extra or {}).get("prep"))
             tgt, w = color_targets(b, x, dev)
             images, tgt = photometric_shared(x["images"], tgt, gen)
+            if args.occluders > 0:
+                ov, pv = x["obs_valid"], x["pix_valid"]
+                vm = ov if pv is None else (pv if ov is None else pv * ov)
+                images = paste_occluders(images, gen, args.occluders, args.occ_max, vm)
+            if args.dump_aug and step == 0:
+                from PIL import Image
+                Path(args.dump_aug).mkdir(parents=True, exist_ok=True)
+                for i in range(min(8, images.shape[0])):
+                    a = (images[i, 0].float().clamp(0, 1) * 255).byte().permute(1, 2, 0).cpu().numpy()
+                    Image.fromarray(a).save(Path(args.dump_aug) / f"aug_{i}.jpg", quality=88)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 out = model(images, x["rig"], x["pix_valid"], obs_valid=x["obs_valid"])
             Ls = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw)
