@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Road-surface colour evaluation (TanitBench colour track).
 
-  python scripts/eval/eval_color.py --ckpt runs/color_v2/ckpt_best.pt --name color_v2 [--frame-stride 5] [--panels 8]
+  python scripts/eval/eval_color.py --ckpt runs/color_v3/ckpt_best.pt --name color_v3 [--frame-stride 5] [--panels 8]
 
 Variants (same frames, same targets):
   nominal       the recorded front camera
@@ -9,6 +9,7 @@ Variants (same frames, same targets):
   real_3        the recorded front + cross-left + cross-right cameras (clips where all three exist, |dt| <= 20 ms)
 Each is scored against the de-occluded colour targets with tanitmap.eval.color (seen / occluded / unseen cells,
 by range) and compared with the classic real map (current frame projected onto the ground, gaps = mean colour).
+Road-paint contrast (tanitmap.eval.color.MarkingContrast) measures blur.
 Writes runs/eval/color/<name>/results.json and private visual panels to media/color/<name>/.
 """
 from __future__ import annotations
@@ -31,7 +32,7 @@ from tanitmap.data.batch import prepare_eval_rig  # noqa: E402
 from tanitmap.data.egomask import ego_mask  # noqa: E402
 from tanitmap.data.colormap import ColorMosaic, has_colormap, target_weight  # noqa: E402
 from tanitmap.data.datasets import ColorFrameDataset, MultiCamFrameDataset, available, available_multicam  # noqa: E402
-from tanitmap.eval.color import ColorAccumulator, naive_realmap  # noqa: E402
+from tanitmap.eval.color import ColorAccumulator, MarkingContrast, naive_realmap  # noqa: E402
 from tanitmap.eval.metrics import SegAccumulator, upsample_to_fine  # noqa: E402
 from tanitmap.eval.runner import load_checkpoint  # noqa: E402
 from tanitmap.models.color import crop_gt01  # noqa: E402
@@ -95,6 +96,7 @@ def panel(x, b, out, i, path: Path):
 @torch.no_grad()
 def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int) -> dict:
     cm, cb, seg = ColorAccumulator(dev), ColorAccumulator(dev), SegAccumulator(device=dev)
+    mc = MarkingContrast(dev)
     gsum = gn = 0.0
     road_in = road_w = 0.0
     t_model, frames, made = 0.0, 0, 0
@@ -110,8 +112,11 @@ def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int) -> d
         tgt = b["rgb_t"].to(dev).float() / 255
         w = b["rgb_w"].to(dev).float()[:, None] / 255
         obs = crop_gt01(out["obs"])
-        cm.add(crop_gt01(out["rgb"]), tgt, w, obs)
-        cb.add(naive_realmap(obs), tgt, w, obs)
+        rgb, naive = crop_gt01(out["rgb"]), naive_realmap(obs)
+        cm.add(rgb, tgt, w, obs)
+        cb.add(naive, tgt, w, obs)
+        for k, im in (("target", tgt), ("model", rgb), ("realmap", naive)):
+            mc.add(k, im, w, x["codes"])
         seg.add(torch.softmax(upsample_to_fine(crop_gt(out["logits"])), 1), x["codes"])
         v = obs[:, 3:4]
         gsum += float((crop_gt01(out["gate"]) * v).sum())
@@ -123,7 +128,8 @@ def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int) -> d
             panel(x, b, out, 0, pdir / f"panel_{made:02d}.jpg")
             made += 1
     s = seg.summary()
-    return {"model": cm.summary(), "baseline_realmap": cb.summary(), "mIoU": s["mIoU"], "frames": frames,
+    return {"model": cm.summary(), "baseline_realmap": cb.summary(), "marking_contrast": mc.summary(),
+            "mIoU": s["mIoU"], "frames": frames,
             "gate_mean_seen": gsum / max(gn, 1.0), "model_ms_per_frame": 1000 * t_model / max(frames, 1),
             "target_in_road_mask": road_in / road_w if road_w > 0 else None}
 
@@ -177,7 +183,9 @@ def main():
               f" | real map L1 {bl['all']['L1']:.1f} PSNR {bl['all']['PSNR']:.2f}"
               f" | occluded {m['occluded']['L1'] or float('nan'):.1f} vs {bl['occluded']['L1'] or float('nan'):.1f}"
               f" | unseen {m['unseen']['L1'] or float('nan'):.1f} vs {bl['unseen']['L1'] or float('nan'):.1f}"
-              f" | mIoU {r['mIoU']:.3f} gate {r['gate_mean_seen']:.2f}", flush=True)
+              f" | mIoU {r['mIoU']:.3f} gate {r['gate_mean_seen']:.2f}"
+              f" | paint contrast kept {r['marking_contrast']['model'].get('retention') or float('nan'):.2f}"
+              f" (real map {r['marking_contrast']['realmap'].get('retention') or float('nan'):.2f})", flush=True)
         (out_dir / "results.json").write_text(json.dumps(res, indent=1))
     print("wrote", out_dir / "results.json")
 

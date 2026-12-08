@@ -6,7 +6,8 @@ tanitmap/data/colormap.target_weight), weighted by the target weight, split by
   occluded  seen, but the observed pixel differs from the target by > 0.15 (mean abs RGB): something else covers
             the road there now (vehicle, person, shadow change) -> de-occlusion quality
   unseen    no camera sees the cell now (out of view / behind the ego) -> gap filling (imagination)
-and by range band.  L1 in grey levels (0..255), PSNR in dB.
+and by range band.  L1 in grey levels (0..255), PSNR in dB.  MarkingContrast measures how much of the road
+paint's contrast a map keeps (blur).
 The reference baseline is the classic "real map": the current frame projected onto the ground, gaps filled with
 the frame's mean road colour.
 """
@@ -19,6 +20,52 @@ import torch
 BANDS = ((0, 200), (200, 400), (400, 600), (600, 1000))       # GT rows at 0.1 m: 0-20, 20-40, 40-60, 60-100 m
 BAND_NAMES = ("0-20m", "20-40m", "40-60m", "60-100m")
 SUBSETS = ("all", "seen", "occluded", "unseen")
+PAINT = (2, 3, 4)                                               # lane line, crosswalk, arrow / text
+ASPHALT = 1
+
+
+def paint_mask(codes: torch.Tensor) -> torch.Tensor:
+    return (codes == PAINT[0]) | (codes == PAINT[1]) | (codes == PAINT[2])
+
+
+class MarkingContrast:
+    """Luminance contrast of road paint (PAINT cells) against plain drivable surface, on target cells, weighted by
+    the target weight, by range band, for named sources (target, model, real map, ...).  Paint is a few per cent
+    of the road cells, so L1 hardly notices when a model blurs it away; the contrast does.  retention = a source's
+    contrast / the target's."""
+
+    def __init__(self, device="cuda"):
+        self.dev = device
+        self.s: dict[str, torch.Tensor] = {}       # name -> (bands, 4): sum wL paint, w paint, wL asphalt, w asphalt
+
+    @torch.no_grad()
+    def add(self, name: str, img: torch.Tensor, w: torch.Tensor, codes: torch.Tensor):
+        """img (B, 3, H, W) in [0, 1]; w (B, 1, H, W) or (B, H, W); codes (B, H, W) GT raster."""
+        img = img.float()
+        L = 0.299 * img[:, 0] + 0.587 * img[:, 1] + 0.114 * img[:, 2]
+        w = (w[:, 0] if w.dim() == 4 else w).float()
+        if codes.dim() == 4:
+            codes = codes[:, 0]
+        p, a = paint_mask(codes).float() * w, (codes == ASPHALT).float() * w
+        s = self.s.setdefault(name, torch.zeros(len(BANDS), 4, dtype=torch.float64, device=self.dev))
+        for j, (r0, r1) in enumerate(BANDS):
+            LL, pp, aa = L[:, r0:r1], p[:, r0:r1], a[:, r0:r1]
+            s[j] += torch.stack([(LL * pp).sum(), pp.sum(), (LL * aa).sum(), aa.sum()]).double()
+
+    def summary(self, ref: str = "target") -> dict:
+        def c(t):
+            return None if t[1] <= 0 or t[3] <= 0 else float(t[0] / t[1] - t[2] / t[3])
+
+        out = {n: {"all": c(s.sum(0)), "by_range": {BAND_NAMES[j]: c(s[j]) for j in range(len(BANDS))}}
+               for n, s in self.s.items()}
+        if ref in out:
+            r = out[ref]
+            ratio = lambda a, b: a / b if a is not None and b else None
+            for n, d in out.items():
+                if n != ref:
+                    d["retention"] = ratio(d["all"], r["all"])
+                    d["retention_by_range"] = {k: ratio(d["by_range"][k], r["by_range"][k]) for k in BAND_NAMES}
+        return out
 
 
 def naive_realmap(obs: torch.Tensor) -> torch.Tensor:

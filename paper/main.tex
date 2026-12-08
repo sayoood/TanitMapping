@@ -336,8 +336,10 @@ $k$; a convolutional head at 0.1\,m predicts a copy gate $g$ and a generated col
 $g\,\mathrm{observed}\,e^{k}+(1-g)\,c$ with $g=0$ where no camera sees the cell. The gain relights the observation:
 the targets are radiometrically normalised (see below), the camera pixel is not, so a plain copy would carry the
 headlight pattern and the exposure into the map. The gate is supervised directly: it should copy where the relit
-pixel matches the target and fill in where it does not (vehicles, people, shadows, the smear of anything above the
-road). There, and where nothing is seen, the head generates the colour from context. The map covers the paved road:
+pixel matches the target, up to a one-cell shift so that the edges of road paint do not count as mismatches, and
+fill in where it does not (vehicles, people, shadows, the smear of anything above the road). Road paint covers a
+few per cent of the cells and is weighted four times in the colour loss, so that blurring it away does not pay
+off. There, and where nothing is seen, the head generates the colour from context. The map covers the paved road:
 the cells where the semantic head predicts a road-surface class. Like GSL, the head takes the cameras as a set, so
 it works for any rig.
 
@@ -353,8 +355,10 @@ positions that move with the camera, by an amount growing with $h$ and the camer
 objects therefore disagree with the views that see the road itself and are rejected; moving objects are
 rejected because they occupy a cell only briefly. The inlier share of the final estimate is the target's
 confidence. Two limits remain: a stationary ego provides no parallax, and the ground under a parked car is
-never seen. We therefore restrict the targets to cells whose (automatic) label is a road-surface class, and
-weight them by confidence and by the sharpness of their best view.
+never seen. We therefore restrict the targets to cells whose (automatic) label is a road-surface class and that
+connect to the vehicle's own road in that frame's label, and weight them by confidence and by the sharpness of
+their best view. Road beyond a barrier or a verge (the other carriageway, a slip road) is labelled road too, but
+the camera sees it only past the barrier and its vegetation.
 
 Three effects move with the vehicle rather than with the world, so parallax cannot reject them, and density
 weighting would even favour them because they appear in the sharpest, nearest views.

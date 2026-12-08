@@ -77,12 +77,30 @@ class ColorMosaic:
         return out, conf, dmax
 
 
+def ego_road(codes: np.ndarray, seed_m: float = 25.0, seed_half_m: float = 2.0, res: float = 0.1,
+             through_unseen: bool = False) -> np.ndarray:
+    """(H, W) bool: paved road cells (ROAD_SURFACE) 4-connected to the road straight ahead of the car (rows up to
+    seed_m, |y| <= seed_half_m), in the GT raster convention (row 0 nearest, centre column y = 0).
+    Road beyond a barrier or a verge (the other carriageway, a slip road, a parallel street) is labelled road too,
+    but the camera sees it only past the barrier, the verge and its vegetation: its ground-plane projection is a
+    smear.  through_unseen lets not-seen cells (255) connect road components (they are never kept themselves)."""
+    road = np.isin(codes, ROAD_SURFACE)
+    link = (road | (codes == 255)) if through_unseen else road
+    n, lab = cv2.connectedComponents(link.astype(np.uint8), connectivity=4)
+    H, W = codes.shape
+    r1, c0, c1 = int(seed_m / res), W // 2 - int(seed_half_m / res), W // 2 + int(seed_half_m / res)
+    seed = lab[:r1, c0:c1][road[:r1, c0:c1]]
+    keep = np.unique(seed[seed > 0])
+    if keep.size == 0:
+        return np.zeros_like(road)
+    return road & np.isin(lab, keep)
+
+
 def target_weight(conf: np.ndarray, dmax: np.ndarray, codes: np.ndarray) -> np.ndarray:
     """Training/evaluation weight of a colour target cell, uint8 0..255:
     confidence x sharpness of the best view (1 at >= 1 image px per cell, sqrt below) x paved road surface
-    (ROAD_SURFACE: drivable, lane line, crosswalk, arrow/text, hatched).  Not class 0 'seen, no map class'
-    (buildings, vegetation, objects), 5 (kerbs, barriers) or 7 (sidewalk / verge, mostly grass beside rural roads):
-    their ground-plane projection is not their colour."""
+    connected to the car's own road (ego_road; ROAD_SURFACE: drivable, lane line, crosswalk, arrow/text, hatched).
+    Not class 0 'seen, no map class' (buildings, vegetation, objects), 5 (kerbs, barriers) or 7 (sidewalk / verge,
+    mostly grass beside rural roads): their ground-plane projection is not their colour."""
     sharp = np.sqrt(np.clip(dmax, 0.0, 1.0))
-    road = np.isin(codes, ROAD_SURFACE)
-    return np.round(conf.astype(np.float32) * sharp * road).astype(np.uint8)
+    return np.round(conf.astype(np.float32) * sharp * ego_road(codes)).astype(np.uint8)
