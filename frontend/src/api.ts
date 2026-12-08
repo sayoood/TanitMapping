@@ -192,6 +192,30 @@ export interface MediaItem {
   path: string
   bytes: number
   mtime: number
+  category: string
+  title: string
+  desc: string
+  clip: string
+  run: string
+  rule: string
+  layout: string
+  tags: string[]
+}
+export interface MediaCategory {
+  id: string
+  title: string
+  desc: string
+}
+export interface MediaCatalog {
+  categories: MediaCategory[]
+  items: MediaItem[]
+  clips?: Record<string, string> // scene label per clip id
+  runs?: Record<string, string> // short description per run
+}
+export interface DocInfo {
+  id: string
+  title: string
+  desc: string
 }
 
 // ----------------------------------------------------------------------------- fetch helpers

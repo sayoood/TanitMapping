@@ -28,6 +28,7 @@ from ..geometry.bev import CLASS_COLORS, CLASS_NAMES
 from . import data_api as D
 from . import jobs as J
 from . import labels as L
+from .media_catalog import CATEGORIES, CLIPS, RUNS, describe
 
 app = FastAPI(title="TanitMapping")
 app.add_middleware(GZipMiddleware, minimum_size=2000)
@@ -304,11 +305,42 @@ def infer(body: dict = Body(...)):
 # ---------------------------------------------------------------------------- media / paper
 @app.get("/api/media")
 def media():
-    out = []
-    for p in sorted(paths.MEDIA.rglob("*")):
+    items = []
+    for p in paths.MEDIA.rglob("*"):
         if p.suffix.lower() in (".mp4", ".png", ".jpg", ".pdf", ".gif", ".webm"):
-            out.append({"path": str(p.relative_to(paths.MEDIA)), "bytes": p.stat().st_size, "mtime": p.stat().st_mtime})
-    return out
+            st = p.stat()
+            rel = p.relative_to(paths.MEDIA).as_posix()
+            items.append({"path": rel, "bytes": st.st_size, "mtime": st.st_mtime, **describe(rel)})
+    items.sort(key=lambda m: m["path"])
+    return {"categories": CATEGORIES, "items": items, "clips": CLIPS, "runs": RUNS}
+
+
+DOCS = {   # fixed ids only: never a path from the request
+    "modes": ("docs/MODES.md", "How the maps are made: modes", "What Mode 1, 2 and 3 do and how the colour maps are made."),
+    "report": ("private/technical_report.md", "Technical report", "Full technical report (stays on the server)."),
+    "review": ("docs/REVIEW.md", "Review log", "Review rounds and what was changed after each."),
+}
+
+
+@app.get("/api/docs")
+def docs_list():
+    return [{"id": k, "title": t, "desc": d} for k, (rel, t, d) in DOCS.items() if (REPO / rel).is_file()]
+
+
+@app.get("/api/docs/{doc_id}")
+def docs_get(doc_id: str):
+    if doc_id not in DOCS or not (REPO / DOCS[doc_id][0]).is_file():
+        raise HTTPException(404)
+    return Response((REPO / DOCS[doc_id][0]).read_text(encoding="utf-8"), media_type="text/markdown; charset=utf-8",
+                    headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/paper")
+def paper():
+    p = REPO / "paper" / "build" / "main.pdf"
+    if not p.is_file():
+        raise HTTPException(404, "paper not built")
+    return FileResponse(p, media_type="application/pdf", headers={"Cache-Control": "no-cache", "Content-Disposition": "inline"})
 
 
 if paths.MEDIA.exists():

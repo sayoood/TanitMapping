@@ -12,10 +12,12 @@ const Evaluation = lazy(() => import('./pages/Evaluation'))
 const Labeling = lazy(() => import('./pages/Labeling'))
 const Pipelines = lazy(() => import('./pages/Pipelines'))
 const AgnosticLab = lazy(() => import('./pages/AgnosticLab'))
+const Docs = lazy(() => import('./pages/Docs'))
 const Media = lazy(() => import('./pages/Media'))
 
 const NAV: [string, string, string][] = [
   ['/', 'Dashboard', 'dashboard'],
+  ['/docs', 'Docs & Report', 'docs'],
   ['/explorer', 'Explorer', 'explorer'],
   ['/replay', 'Replay', 'replay'],
   ['/world', 'World Map', 'world'],
@@ -98,6 +100,7 @@ export default function App() {
           <Suspense fallback={<Loading />}>
             <Routes>
               <Route path="/" element={<Dashboard />} />
+              <Route path="/docs" element={<Docs />} />
               <Route path="/explorer" element={<Explorer />} />
               <Route path="/replay" element={<Replay />} />
               <Route path="/replay/:sha" element={<Replay />} />

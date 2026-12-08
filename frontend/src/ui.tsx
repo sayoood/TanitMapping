@@ -153,6 +153,7 @@ const ICONS: Record<string, string> = {
   label: 'M4 4h9l7 7-9 9-7-7zM8.5 8.5h.01',
   pipelines: 'M5 5h5v5H5zM14 14h5v5h-5zM10 7.5h4a2 2 0 012 2V14',
   lab: 'M9 3h6M10 3v6l-5 9a2 2 0 002 3h10a2 2 0 002-3l-5-9V3',
+  docs: 'M6 3h9l4 4v14H6zM14 3v5h5M9 13h7M9 17h7',
   media: 'M3 5h18v14H3zM10 9l5 3-5 3z',
 }
 export const Icon = ({ name, size = 18 }: { name: string; size?: number }) => (
