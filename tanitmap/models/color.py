@@ -23,6 +23,7 @@ from ..geometry.bev import ROAD_SURFACE, BevGrid
 from ..geometry.project import project
 
 GRID01 = BevGrid(0.1, 0.0, 102.4, 32.0)    # 1024 x 640 colour grid (the 0.2 m model grid at twice the resolution)
+PAINT = (2, 3, 4)                          # lane line, crosswalk, arrow / text
 GT_ROWS01 = (0, 1000)                     # GT window x 0..100 m, y -30..30 m
 GT_COLS01 = (20, 620)
 
@@ -131,6 +132,111 @@ class ColorHead2(nn.Module):
         y = self.body(torch.cat([f, o.to(f.dtype), oc.to(f.dtype), sem01.to(f.dtype)], 1)).float()
         glog = y[:, 3:4]
         gate = torch.sigmoid(glog) * valid
-        rgb = gate * oc + (1 - gate) * torch.sigmoid(y[:, :3])
+        fill = torch.sigmoid(y[:, :3])
+        rgb = gate * oc + (1 - gate) * fill
         road = sem01[:, list(ROAD_SURFACE)].sum(1, keepdim=True)
-        return {"rgb": rgb, "gate": gate, "gate_logit": glog, "obs_relit": oc, "road": road}
+        paint = sem01[:, list(PAINT)].sum(1, keepdim=True)
+        return {"rgb": rgb, "gate": gate, "gate_logit": glog, "obs_relit": oc, "fill": fill, "road": road,
+                "paint": paint}
+
+
+def _lum(x: torch.Tensor) -> torch.Tensor:
+    return 0.299 * x[:, 0:1] + 0.587 * x[:, 1:2] + 0.114 * x[:, 2:3]
+
+
+def _box(x: torch.Tensor, v: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalised k x k box mean of x over cells where v > 0; returns (mean, share of valid cells)."""
+    num = F.avg_pool2d(x * v, k, 1, k // 2, count_include_pad=False)
+    den = F.avg_pool2d(v, k, 1, k // 2, count_include_pad=False)
+    return num / den.clamp_min(1e-6), den
+
+
+POST_MODES = ("none", "gate+1", "gate+2", "paint", "paint_guard", "detail9", "detail15", "sr15np_pg",
+              "sr15np_pg_g0.08", "sharp")
+SHARP = "sr15np_pg_g0.08"           # the default sharpening rule ("sharp")
+
+
+def relit_smooth(out: dict, k: int, asphalt_only: bool = True) -> torch.Tensor:
+    """The camera pixel relit with the head's own gain, averaged (log domain) over k x k cells of plain road.
+    The head predicts its relight gain from 0.4 m context and learned to darken bright 0.1 m lines with it, which
+    erased lane markings at range; the gain of the surrounding asphalt is the lighting, the line is not.
+    asphalt_only: average only over cells with P(paint) < 0.1."""
+    obs = out["obs"][:, :3].float()
+    oc = out["obs_relit"].float()
+    v = (out["obs"][:, 3:4].float() > 0.5).float()
+    m = v * ((obs > 0.02) & (oc < 0.99) & (oc > 0.005)).float()
+    if asphalt_only and "paint" in out:
+        m = m * (out["paint"].float() < 0.1).float()
+    lg = torch.log((oc + 1e-4) / (obs + 1e-4)) * m
+    num = F.avg_pool2d(lg, k, 1, k // 2, count_include_pad=False)
+    den = F.avg_pool2d(m, k, 1, k // 2, count_include_pad=False)
+    return (obs * torch.exp(num / den.clamp_min(1e-6))).clamp(0, 1) * v
+
+
+def paint_copy(out: dict, oc: torch.Tensor, guard: float = 0.0, lo: float = 0.05, hi: float = 0.25,
+               k: int = 15) -> torch.Tensor:
+    """(B, 1, H, W) in [0, 1]: where to copy the camera pixel as road paint.  P(paint) ramp lo -> hi, only where the
+    pixel is brighter than the generated road colour (a dark vehicle over a line is not copied).
+    guard > 0: and only where the non-paint cells around (k x k) agree with the generated road colour (mean
+    |pixel - generated| < guard): paint is a thin line inside asphalt that matches; a vehicle is a large patch
+    that does not.  Without it a bright car over a predicted line was copied (a smear in the zoom videos)."""
+    fill = out["fill"].float()
+    v = (out["obs"][:, 3:4].float() > 0.5).float()
+    p = ((out["paint"].float() - lo) / (hi - lo)).clamp(0, 1) * v
+    p = p * (_lum(oc) > _lum(fill) + 0.02).float()
+    if guard > 0:
+        d = (oc - fill).abs().mean(1, keepdim=True)
+        q = (1 - p) * v
+        nb = F.avg_pool2d(d * q, k, 1, k // 2, count_include_pad=False) / \
+            F.avg_pool2d(q, k, 1, k // 2, count_include_pad=False).clamp_min(1e-6)
+        p = p * (nb < guard).float()
+    return p
+
+
+@torch.no_grad()
+def post_rgb(out: dict, mode: str = "none") -> torch.Tensor:
+    """Inference-time sharpening rules on a ColorHead2 output (no retraining), (B, 3, H, W):
+      gate+d       copy more: gate = sigmoid(gate logit + d)
+      paint        copy the relit camera pixel wherever the semantic head says road paint (P 0.2 -> 0.6 ramp)
+      paint_guard  the same, only where the pixel is brighter than the generated colour (paint is brighter than
+                   asphalt; a dark vehicle over the line is not copied)
+      detailK      detail transfer: keep the model's K x K local mean, take the camera's local deviation from its own
+                   K x K mean (markings, cracks, patches) wherever the two local means agree (|diff| < 0.04, fading
+                   out by 0.12: no occluder there)
+      srK[np][_pg][_g<t>]  relight with the gain smoothed over K x K cells (np: of plain road only, relit_smooth);
+                   _pg: paint copy (paint_copy, ramp 0.05 -> 0.25); _g<t>: with the occluder guard t
+      sharp        = SHARP
+    The camera pixel resolves 0.1 m markings to ~40 m; the generated colour is decoded from 0.4 m context and
+    cannot."""
+    rgb = out["rgb"].float()
+    if mode in ("", "none") or "fill" not in out:
+        return rgb
+    if mode == "sharp":
+        mode = SHARP
+    oc, fill, g = out["obs_relit"].float(), out["fill"].float(), out["gate"].float()
+    v = (out["obs"][:, 3:4].float() > 0.5).float()
+    if mode.startswith("sr"):
+        tok = mode.split("_")
+        k = int(tok[0][2:].rstrip("np"))
+        oc2 = relit_smooth(out, k, tok[0].endswith("np"))
+        if "pg" in tok:
+            gs = [float(t[1:]) for t in tok if t.startswith("g") and t != "g"]
+            g = torch.maximum(g, paint_copy(out, oc2, gs[0] if gs else 0.0))
+        return g * oc2 + (1 - g) * fill
+    if mode.startswith("gate+"):
+        g2 = torch.sigmoid(out["gate_logit"].float() + float(mode[5:])) * v
+        return g2 * oc + (1 - g2) * fill
+    if mode.startswith("paint"):
+        p = ((out["paint"].float() - 0.2) / 0.4).clamp(0, 1) * v
+        if mode == "paint_guard":
+            p = p * (_lum(oc) > _lum(fill) + 0.02).float()
+        g2 = torch.maximum(g, p)
+        return g2 * oc + (1 - g2) * fill
+    if mode.startswith("detail"):
+        k = int(mode[6:])
+        lo_o, den = _box(oc, v, k)
+        lo_m, _ = _box(rgb, torch.ones_like(v), k)
+        diff = (lo_o - lo_m).abs().mean(1, keepdim=True)
+        agree = (1 - (diff - 0.04) / 0.08).clamp(0, 1) * v * (den > 0.5).float()
+        return (rgb + agree * ((oc - lo_o) - (rgb - lo_m))).clamp(0, 1)
+    raise ValueError(f"unknown post mode {mode}")

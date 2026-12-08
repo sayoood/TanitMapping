@@ -2,6 +2,7 @@
 """Colour-map video of one clip: the road-surface colour model against the classic real map (1920 x 1080, H.264).
 
   python scripts/viz/render_color_video.py --clip <sha12> [--ckpt runs/color_v2/ckpt_best.pt] [--fps 10]
+                                           [--post paint_guard] [--layout zoom]
 
 Runs the colour checkpoint on every frame of the clip (recorded front camera, as the 'nominal' variant of
 scripts/eval/eval_color.py) and scores each frame against the de-occluded colour target with tanitmap.eval.color.
@@ -13,7 +14,9 @@ Layout
           the paved road) | model error against the target | where the model takes the camera pixel (white) or
           fills in (black).  With a head-2 checkpoint the model and trust panels show the predicted paved road
           only; the real map is shown as it is.
-Writes media/videos/<sha12>__color__<name>.mp4 (git-ignored: derived from licensed data).
+--layout zoom: camera and error chart on the left; real map | colour model | target on the right, 48 m ahead x 20 m
+wide at 0.05 m per pixel (the full layout's 0.2 m per pixel makes 0.15 m lane lines sub-pixel in every panel).
+Writes media/videos/<sha12>__color__<name>[__<post>][__zoom].mp4 (git-ignored: derived from licensed data).
 """
 from __future__ import annotations
 
@@ -33,7 +36,7 @@ from tanitmap.data.colormap import has_colormap  # noqa: E402
 from tanitmap.data.datasets import ColorFrameDataset, available  # noqa: E402
 from tanitmap.eval.color import ColorAccumulator, naive_realmap  # noqa: E402
 from tanitmap.eval.runner import load_checkpoint  # noqa: E402
-from tanitmap.models.color import crop_gt01  # noqa: E402
+from tanitmap.models.color import crop_gt01, post_rgb  # noqa: E402
 from tanitmap.server import data_api as D  # noqa: E402
 
 W_OUT, H_OUT = 1920, 1080
@@ -64,6 +67,17 @@ def disp(x: np.ndarray) -> np.ndarray:
     return cv2.resize(np.ascontiguousarray(x[::-1, ::-1]), (PW, PH), interpolation=cv2.INTER_AREA)
 
 
+ZX, ZY, ZS = 48.0, 10.0, 2              # zoom layout: 0-48 m ahead, +-10 m, each 0.1 m cell drawn as ZS x ZS px
+ZPW, ZPH = int(2 * ZY * 10) * ZS, int(ZX * 10) * ZS
+
+
+def dispz(x: np.ndarray) -> np.ndarray:
+    """GT raster at 0.1 m -> zoom panel (forward up, left on the left), 0.05 m per pixel, no smoothing."""
+    c0, c1 = 300 - int(ZY * 10), 300 + int(ZY * 10)
+    z = np.ascontiguousarray(x[:int(ZX * 10), c0:c1][::-1, ::-1])
+    return cv2.resize(z, (ZPW, ZPH), interpolation=cv2.INTER_NEAREST)
+
+
 def to_u8(t: torch.Tensor) -> np.ndarray:
     return (t.float().clamp(0, 1) * 255).round().byte().permute(1, 2, 0).cpu().numpy()
 
@@ -80,7 +94,7 @@ def error_map(pred: np.ndarray, tgt: np.ndarray, w: np.ndarray) -> np.ndarray:
 
 
 @torch.no_grad()
-def run_clip(model, rec, dev, batch: int) -> list[dict]:
+def run_clip(model, rec, dev, batch: int, post: str = "none", zoom: bool = False) -> list[dict]:
     """Every frame of the clip -> display panels and per-frame errors."""
     ds = ColorFrameDataset("eval", recs=[rec], random_t=False, frames=list(range(rec.T)))
     dl = DataLoader(ds, batch_size=batch, shuffle=False, num_workers=4)
@@ -91,7 +105,7 @@ def run_clip(model, rec, dev, batch: int) -> list[dict]:
         with torch.autocast("cuda", dtype=torch.bfloat16):
             out = model(x["images"], x["rig"], x["pix_valid"], obs_valid=x["obs_valid"])
         obs = crop_gt01(out["obs"])
-        pred = crop_gt01(out["rgb"]).float()
+        pred = crop_gt01(post_rgb(out, post)).float()
         naive = naive_realmap(obs)
         tgt = b["rgb_t"].to(dev).float() / 255
         w = b["rgb_w"].to(dev).float()[:, None] / 255
@@ -105,6 +119,15 @@ def run_clip(model, rec, dev, batch: int) -> list[dict]:
                 acc[k] = a.summary()
             t_np = b["rgb_t"][i].permute(1, 2, 0).numpy()
             w_np = b["rgb_w"][i].numpy()
+            if zoom:                               # real map | model | target at 0.05 m per pixel
+                p_z, t_z, n_z = dispz(to_u8(pred[i])), dispz(t_np), dispz(to_u8(naive[i]))
+                t_z[dispz(w_np) == 0] = NO_TARGET
+                if road is not None:
+                    p_z[dispz((road[i, 0].clamp(0, 1) * 255).round().byte().cpu().numpy()) < 128] = NO_TARGET
+                out_frames.append({"t": int(b["t"][i]), "real": n_z, "model": p_z, "target": t_z,
+                                   "L1": {k: acc[k]["all"]["L1"] for k in acc},
+                                   "L1_occ": {k: acc[k]["occluded"]["L1"] for k in acc}})
+                continue
             p_d, t_d = disp(to_u8(pred[i])), disp(t_np)
             w_d = cv2.resize(np.ascontiguousarray(w_np[::-1, ::-1]), (PW, PH), interpolation=cv2.INTER_NEAREST)
             tgt_show = t_d.copy()
@@ -188,6 +211,47 @@ def legend(w: int, h: int) -> np.ndarray:
     return p
 
 
+def write_zoom(wr, F: list[dict], J, info, L1: dict, n: int, post: str):
+    """Zoom layout: camera and error chart on the left, three large bird's-eye panels on the right (real map, colour
+    model, target), 48 m ahead x 20 m wide, every 0.1 m cell drawn as 2 x 2 px, so 0.15 m lane lines are visible."""
+    gap, top = 12, 64
+    x0 = W_OUT - 3 * ZPW - 2 * gap - 12
+    cw = x0 - 24
+    ch = int(cw * 9 / 16)
+    names = [("real", "Real map (baseline)"), ("model", "Colour model" + ("" if post in ("", "none") else f" + {post}")),
+             ("target", "Target (whole clip)")]
+    notes = ["Bird's-eye maps: 48 m ahead x 20 m wide,", "forward up, car at the bottom centre,",
+             "0.05 m per pixel (one 0.1 m cell = 2 x 2 px).", "",
+             "Real map: the current frame on the ground.", "Colour model: road colour, de-occluded.",
+             "Target: road colour of each cell from the", "whole clip (cars removed, lighting evened",
+             "out); grey = no target there."]
+    for i, f in enumerate(F):
+        fr = np.full((H_OUT, W_OUT, 3), BG, np.uint8)
+        text(fr, f"{info.clip_id[:8]}  rig {info.rig}  t = {f['t'] / 10:5.1f} s", (12, 30), 0.6)
+        fr[top:top + ch, 12:12 + cw] = cv2.resize(J.decode(f["t"]), (cw, ch), interpolation=cv2.INTER_AREA)
+        ph = 250
+        fr[top + ch + 16:top + ch + 16 + ph, 12:12 + cw] = plot(cw, ph, L1, n, i, "Colour error (L1, grey levels)")
+        for k, s in enumerate(notes):
+            text(fr, s, (16, top + ch + ph + 50 + 22 * k), 0.47, INK2)
+        for k, (key, title) in enumerate(names):
+            x = x0 + k * (ZPW + gap)
+            fr[top:top + ZPH, x:x + ZPW] = f[key]
+            cv2.rectangle(fr, (x, top), (x + ZPW - 1, top + ZPH - 1), (60, 60, 60), 1)
+            cv2.drawMarker(fr, (x + ZPW // 2, top + ZPH - 2), (255, 255, 255), cv2.MARKER_TRIANGLE_UP, 14, 2)
+            for m in (10, 20, 30, 40):                     # range ticks every 10 m
+                y = top + ZPH - int(m * 10 * ZS)
+                cv2.line(fr, (x - 6, y), (x, y), INK2, 1)
+                if k == 0:
+                    text(fr, f"{m}", (x - 30, y + 5), 0.42, INK2)
+            text(fr, title, (x, top - 14), 0.55)
+            if key in ("real", "model") and f["L1"][key] is not None:
+                cv2.line(fr, (x + ZPW - 96, top - 19), (x + ZPW - 80, top - 19), SERIES[key], 3)
+                text(fr, f"L1 {f['L1'][key]:.1f}", (x + ZPW - 74, top - 14), 0.45, INK2)
+        wr.send(np.ascontiguousarray(fr).tobytes())
+        if i % 50 == 0:
+            print(f"frame {i}/{n}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--clip", required=True)
@@ -196,6 +260,9 @@ def main():
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--out", default="")
+    ap.add_argument("--post", default="none", help="inference-time rule (tanitmap.models.color.post_rgb)")
+    ap.add_argument("--layout", default="full", choices=("full", "zoom"),
+                    help="full: 5 panels, 100 m x 60 m at 0.2 m/px; zoom: 3 panels, 48 m x 20 m at 0.05 m/px")
     a = ap.parse_args()
     sha, dev = a.clip, "cuda"
     rec = next((r for r in available("eval") if r.sha12 == sha), None)
@@ -205,14 +272,16 @@ def main():
     assert getattr(model.cfg, "color", False), "not a colour checkpoint"
     model.eval()
     name = Path(a.ckpt).parent.name
-    F = run_clip(model, rec, dev, a.batch)
+    zoom = a.layout == "zoom"
+    F = run_clip(model, rec, dev, a.batch, a.post, zoom)
     if a.max_frames:
         F = F[:a.max_frames]
     n = len(F)
     L1 = {k: [f["L1"][k] for f in F] for k in ("model", "real")}
     L1o = {k: [f["L1_occ"][k] for f in F] for k in ("model", "real")}
 
-    out = Path(a.out) if a.out else paths.MEDIA / "videos" / f"{sha}__color__{name}.mp4"
+    tag = name + ("" if a.post in ("", "none") else f"__{a.post}") + ("__zoom" if zoom else "")
+    out = Path(a.out) if a.out else paths.MEDIA / "videos" / f"{sha}__color__{tag}.mp4"
     out.parent.mkdir(parents=True, exist_ok=True)
     import imageio_ffmpeg
 
@@ -221,6 +290,11 @@ def main():
                                      output_params=["-crf", "19", "-preset", "medium", "-movflags", "+faststart"])
     wr.send(None)
     J, info = D.jpk(sha), D.rec(sha)
+    if zoom:
+        write_zoom(wr, F, J, info, L1, n, a.post)
+        wr.close()
+        print("wrote", out, flush=True)
+        return
     leg = legend(W_OUT - 1560, H_OUT - 540)
     names = [("real", "Real map (baseline)"), ("model", "Colour model"), ("target", "Target (whole clip)"),
              ("error", "Model error"), ("gate", "Model trust map")]

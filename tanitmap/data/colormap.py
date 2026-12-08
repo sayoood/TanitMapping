@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -18,7 +20,8 @@ import numpy as np
 from .. import paths
 from ..geometry.bev import FINE, ROAD_SURFACE, BevGrid
 
-COLORMAP = paths.DATA / "colormap"
+# TANIT_COLORMAP: read another target set (e.g. data/colormap_cm4 while it is built next to the current one)
+COLORMAP = Path(os.environ["TANIT_COLORMAP"]) if os.environ.get("TANIT_COLORMAP") else paths.DATA / "colormap"
 
 
 def has_colormap(sha12: str) -> bool:

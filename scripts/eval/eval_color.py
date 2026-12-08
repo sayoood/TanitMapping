@@ -2,6 +2,7 @@
 """Road-surface colour evaluation (TanitBench colour track).
 
   python scripts/eval/eval_color.py --ckpt runs/color_v3/ckpt_best.pt --name color_v3 [--frame-stride 5] [--panels 8]
+                                    [--post gate+2,paint,detail9]   (inference-time sharpening rules, scored too)
 
 Variants (same frames, same targets):
   nominal       the recorded front camera
@@ -35,7 +36,7 @@ from tanitmap.data.datasets import ColorFrameDataset, MultiCamFrameDataset, avai
 from tanitmap.eval.color import ColorAccumulator, MarkingContrast, naive_realmap  # noqa: E402
 from tanitmap.eval.metrics import SegAccumulator, upsample_to_fine  # noqa: E402
 from tanitmap.eval.runner import load_checkpoint  # noqa: E402
-from tanitmap.models.color import crop_gt01  # noqa: E402
+from tanitmap.models.color import POST_MODES, crop_gt01, post_rgb  # noqa: E402
 from tanitmap.models.mapper import crop_gt  # noqa: E402
 
 CAMS3 = [corpus.FRONT, "camera_cross_left_120fov", "camera_cross_right_120fov"]
@@ -94,9 +95,10 @@ def panel(x, b, out, i, path: Path):
 
 
 @torch.no_grad()
-def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int) -> dict:
+def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int, posts: tuple = ()) -> dict:
     cm, cb, seg = ColorAccumulator(dev), ColorAccumulator(dev), SegAccumulator(device=dev)
     mc = MarkingContrast(dev)
+    cp = {m: ColorAccumulator(dev) for m in posts}
     gsum = gn = 0.0
     road_in = road_w = 0.0
     t_model, frames, made = 0.0, 0, 0
@@ -117,6 +119,11 @@ def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int) -> d
         cb.add(naive, tgt, w, obs)
         for k, im in (("target", tgt), ("model", rgb), ("realmap", naive)):
             mc.add(k, im, w, x["codes"])
+        for m in posts:                                 # inference-time sharpening rules, same forward pass
+            pr = crop_gt01(post_rgb(out, m))
+            cp[m].add(pr, tgt, w, obs)
+            mc.add("post:" + m, pr, w, x["codes"])
+            del pr
         seg.add(torch.softmax(upsample_to_fine(crop_gt(out["logits"])), 1), x["codes"])
         v = obs[:, 3:4]
         gsum += float((crop_gt01(out["gate"]) * v).sum())
@@ -129,6 +136,7 @@ def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int) -> d
             made += 1
     s = seg.summary()
     return {"model": cm.summary(), "baseline_realmap": cb.summary(), "marking_contrast": mc.summary(),
+            "post": {m: cp[m].summary() for m in posts},
             "mIoU": s["mIoU"], "frames": frames,
             "gate_mean_seen": gsum / max(gn, 1.0), "model_ms_per_frame": 1000 * t_model / max(frames, 1),
             "target_in_road_mask": road_in / road_w if road_w > 0 else None}
@@ -142,7 +150,10 @@ def main():
     ap.add_argument("--max-clips", type=int, default=0)
     ap.add_argument("--panels", type=int, default=8)
     ap.add_argument("--variants", default="nominal,cams3_split,real_3")
+    ap.add_argument("--post", default="", help="comma list of tanitmap.models.color.post_rgb rules to score as well "
+                                                "(e.g. " + ",".join(POST_MODES[1:]) + ")")
     a = ap.parse_args()
+    posts = tuple(m for m in a.post.split(",") if m and m != "none")
     dev = "cuda"
     model, kind = load_checkpoint(str(paths.ROOT / a.ckpt), dev)[:2]
     assert getattr(model.cfg, "color", False), "not a colour checkpoint"
@@ -161,7 +172,7 @@ def main():
             ds = ColorFrameDataset("eval", recs=recs, random_t=False,
                                    frames=list(range(0, 201, a.frame_stride)))
             dl = DataLoader(ds, batch_size=4, shuffle=False, num_workers=4)
-            r = run_variant(model, dl, dev, None if v == "nominal" else VIRT3, pdir, a.panels)
+            r = run_variant(model, dl, dev, None if v == "nominal" else VIRT3, pdir, a.panels, posts)
             r["clips"] = len(ds.recs)
         else:
             mrecs = [r for r in available_multicam("eval", CAMS3) if has_colormap(r.sha12)]
@@ -175,7 +186,7 @@ def main():
                 if len(ds):
                     parts.append(ds)
             dl = DataLoader(torch.utils.data.ConcatDataset(parts), batch_size=2, shuffle=False, num_workers=4)
-            r = run_variant(model, dl, dev, {"real_cams": CAMS3}, pdir, a.panels)
+            r = run_variant(model, dl, dev, {"real_cams": CAMS3}, pdir, a.panels, posts)
             r["clips"] = len(parts)
         res["variants"][v] = r
         m, bl = r["model"], r["baseline_realmap"]
@@ -186,6 +197,11 @@ def main():
               f" | mIoU {r['mIoU']:.3f} gate {r['gate_mean_seen']:.2f}"
               f" | paint contrast kept {r['marking_contrast']['model'].get('retention') or float('nan'):.2f}"
               f" (real map {r['marking_contrast']['realmap'].get('retention') or float('nan'):.2f})", flush=True)
+        for m in posts:
+            pm, rk = r["post"][m], r["marking_contrast"]["post:" + m].get("retention_by_range") or {}
+            print(f"    post {m:12s} L1 {pm['all']['L1']:.2f} occluded {pm['occluded']['L1'] or float('nan'):.1f}"
+                  f" | paint contrast kept " + " ".join(f"{k} {(x if x is not None else float('nan')):.2f}"
+                                                       for k, x in rk.items()), flush=True)
         (out_dir / "results.json").write_text(json.dumps(res, indent=1))
     print("wrote", out_dir / "results.json")
 
