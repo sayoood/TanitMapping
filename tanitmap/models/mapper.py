@@ -162,6 +162,9 @@ class Mapper(nn.Module):
                 out.update(self.color(out["feat04"], out["obs"], out["logits"], out["cov_logit"]))
             else:
                 out.update(self.color(out["feat04"], out["obs"]))
+        temp = (self.cfg.extra or {}).get("temperature")             # post-hoc calibration (fit_temperature.py)
+        if temp:                                                      # after the colour head: its inputs stay as trained
+            out["logits"] = out["logits"] / float(temp)
         return out
 
 

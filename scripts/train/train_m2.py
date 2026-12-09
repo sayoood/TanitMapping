@@ -83,6 +83,10 @@ def main():
     ap.add_argument("--ckpt-every", type=int, default=1000)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--w-thin", type=float, default=0.0,
+                    help="weight of the thin-class tolerance soft-F1 loss (tanitmap/train/losses.py; m2_v2: 0.5)")
+    ap.add_argument("--init-m2", default="", help="start from this Mode-2 checkpoint (its EMA weights); --init still "
+                                                  "gives the configuration")
     args = ap.parse_args()
     dev = "cuda"
     torch.manual_seed(args.seed)
@@ -103,6 +107,9 @@ def main():
     m1 = Mapper(cfg)
     m1.load_state_dict(sd["ema"])
     model = TemporalMapper(m1).to(dev)
+    if args.init_m2:                                # continue a Mode-2 model (e.g. longer training, new loss)
+        s2 = torch.load(args.init_m2, map_location="cpu", weights_only=False)
+        model.load_state_dict(s2.get("ema", s2.get("model")))
     run = RunDir(args.run, "train_m2", {"args": vars(args), "model": asdict(cfg)})
     named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     groups = []
@@ -166,7 +173,11 @@ def main():
                     Tn = noisy(Tt, gen, args.noise) if t > 0 else None
                     with torch.autocast("cuda", dtype=torch.bfloat16):
                         out, state = model.step(x["images"], x["rig"], state, Tn, dt[:, t], x["pix_valid"])
-                    Lm = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw)
+                    Lm = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw,
+                                  w_thin=args.w_thin)
+                    if "thin" in Lm:
+                        agg["thin"] = agg.get("thin", 0.0) + float(Lm["thin"])
+                        agg["n_thin"] = agg.get("n_thin", 0) + 1
                     losses.append((0.5 + 0.5 * t / max(1, Ltot - 1)) * Lm["loss"])
                     if t > 0 and "dpose" in state:
                         target = se2_params(Tt @ torch.linalg.inv(Tn))
@@ -192,6 +203,8 @@ def main():
                     t_last = time.time()
                     rec = {"step": step, "lr": lr, "loss": agg["loss"] / agg["n"], "gnorm": float(gn), "it_s": 25 / dtm,
                            "mem_GB": torch.cuda.max_memory_allocated() / 1e9, "seq_len": Ltot, "chunk": Lc}
+                    if agg.get("n_thin"):
+                        rec["thin"] = agg["thin"] / agg["n_thin"]
                     if agg.get("n_pose"):
                         rec["pose_err_m"] = agg["pose_err_m"] / agg["n_pose"]
                         rec["noise_m"] = agg["noise_m"] / agg["n_pose"]
