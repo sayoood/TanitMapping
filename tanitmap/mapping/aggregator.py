@@ -78,6 +78,10 @@ class WorldAggregator:
         if cfg.out_tau > 0:                                        # separate output canvas
             self.Ao, self.Wo = torch.zeros_like(self.A), torch.zeros_like(self.W)
             self.rel_o = torch.exp(-x[..., 0] / cfg.out_tau)
+            # its weights fall to ~1e-9 at 100 m: normalise with an eps below the smallest weight, or the far cells'
+            # pooled log-probabilities are divided by eps instead of their weight and flatten towards uniform
+            # (argmax unchanged, confidence wrong)
+            self.eps_o = cfg.eps * float(math.exp(-WIN.x_max / cfg.out_tau))
         if cfg.reg_lag > 0:                                        # lagged registration canvas
             self.Ar, self.Wr = torch.zeros_like(self.A), torch.zeros_like(self.W)
             self.queue: deque = deque()
@@ -131,11 +135,12 @@ class WorldAggregator:
         """Fused probabilities (C, H, W) and evidence weight (1, H, W) at rig-frame points xy_rig (H, W, 2).  The
         canvas keeps what the car has passed, so the points may lie behind the car; read those with near=False
         (the range_tau canvas)."""
-        A_c, W_c = (self.Ao, self.Wo) if (near and self.cfg.out_tau > 0) else (self.A, self.W)
+        use_near = near and self.cfg.out_tau > 0
+        A_c, W_c = (self.Ao, self.Wo) if use_near else (self.A, self.W)
         g = self._canvas_grid(T_world_rig, xy_rig)[None]
         A = F.grid_sample(A_c[None], g, mode="bilinear", align_corners=False)[0]
         W = F.grid_sample(W_c[None], g, mode="bilinear", align_corners=False)[0]
-        prob = torch.softmax(A / W.clamp_min(self.cfg.eps), 0)
+        prob = torch.softmax(A / W.clamp_min(self.eps_o if use_near else self.cfg.eps), 0)
         return prob, W
 
     # ------------------------------------------------------------------ registration
