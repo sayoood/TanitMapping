@@ -243,6 +243,9 @@ def main():
     ap.add_argument("--occluders", type=float, default=0.0, help="share of samples with synthetic occluders (v4: 0.5)")
     ap.add_argument("--occ-max", type=int, default=3, help="up to this many occluders per sample")
     ap.add_argument("--dump-aug", default="", help="write the first augmented batch as JPEGs to this directory")
+    ap.add_argument("--objmask", action="store_true",
+                    help="keep the obstacle-track object boxes out of the colour observation (colour v5): under a box "
+                         "the head must generate the road (scripts/data/build_objmask.py)")
     ap.add_argument("--w-mark", type=float, default=4.0, help="colour-loss weight of road-paint cells (v2: 1)")
     ap.add_argument("--init", default="runs/m1_v1/ckpt_best.pt")
     ap.add_argument("--steps", type=int, default=12000)
@@ -290,12 +293,12 @@ def main():
     cw = torch.tensor(class_weights(), device=dev)
 
     tr, va = train_val_split(available("train"))
-    ds = ColorFrameDataset("train", stride=2, recs=tr)
+    ds = ColorFrameDataset("train", stride=2, recs=tr, objmask=args.objmask)
     dl = DataLoader(ds, batch_size=args.bs, shuffle=True, num_workers=args.workers, pin_memory=True, drop_last=True,
                     persistent_workers=True, prefetch_factor=2)
     if len(ds) == 0:
         raise SystemExit("no training clips with colour targets (run scripts/data/build_colormap.py)")
-    vds = ColorFrameDataset("train", recs=va, random_t=False, frames=[30, 90, 150])
+    vds = ColorFrameDataset("train", recs=va, random_t=False, frames=[30, 90, 150], objmask=args.objmask)
     vdl = DataLoader(vds, batch_size=4, shuffle=False, num_workers=2)
     run.log({"event": "start", "train_clips": len(ds.recs), "train_items": len(ds), "val_frames": len(vds),
              "missing_init": len(missing)})
@@ -317,6 +320,7 @@ def main():
             images, tgt = photometric_shared(x["images"], tgt, gen)
             if args.occluders > 0:
                 ov, pv = x["obs_valid"], x["pix_valid"]
+                ov = None if ov is None else ov[:, :, :1]          # channel 0: not the ego body
                 vm = ov if pv is None else (pv if ov is None else pv * ov)
                 images = paste_occluders(images, gen, args.occluders, args.occ_max, vm)
             if args.dump_aug and step == 0:

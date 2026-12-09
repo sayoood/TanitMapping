@@ -143,7 +143,7 @@ class Mapper(nn.Module):
         return fn(b04, b08, b02) if (fn is not None and self.training) else self.bev(b04, b08, b02)
 
     def forward(self, images: torch.Tensor, rig: dict, pix_valid: torch.Tensor | None = None, geo: dict | None = None,
-                obs_valid: torch.Tensor | None = None):
+                obs_valid: torch.Tensor | None = None, mask_objects: bool = True):
         """obs_valid (B, N, 1, H, W): pixels that may be copied into the colour map (not the ego body); it only
         affects the colour observation, never the semantic map."""
         if self.cfg.color and geo is None:
@@ -156,7 +156,17 @@ class Mapper(nn.Module):
             out["logits"] = out["logits"] + torch.tensor(lb, device=out["logits"].device,
                                                          dtype=out["logits"].dtype).view(1, -1, 1, 1)
         if self.cfg.color:
+            obj = None
+            if obs_valid is not None and obs_valid.shape[2] > 1:     # channel 1: object mask (obstacle tracks)
+                obj = (obs_valid[:, :, 1:2] > 0.5).to(images.dtype)
+                obs_valid = obs_valid[:, :, :1]
             ov = pix_valid if obs_valid is None else (obs_valid if pix_valid is None else pix_valid * obs_valid)
+            if obj is not None:
+                # share of each ground cell's camera evidence that falls on an object (scoring; objects stay visible)
+                out["obj01"] = observe(obj.expand(-1, -1, 3, -1, -1), geo["g01"], ov)[:, :1]
+                if mask_objects:                                       # an object is not road: never copy it
+                    out["obs_unmasked"] = observe(images, geo["g01"], ov)   # the plain camera projection (baselines)
+                    ov = (1 - obj) if ov is None else ov * (1 - obj)
             out["obs"] = observe(images, geo["g01"], ov)
             if self.cfg.color_head >= 2:
                 out.update(self.color(out["feat04"], out["obs"], out["logits"], out["cov_logit"]))

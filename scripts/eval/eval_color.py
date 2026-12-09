@@ -95,7 +95,8 @@ def panel(x, b, out, i, path: Path):
 
 
 @torch.no_grad()
-def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int, posts: tuple = ()) -> dict:
+def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int, posts: tuple = (),
+                mask_objects: bool = True) -> dict:
     cm, cb, seg = ColorAccumulator(dev), ColorAccumulator(dev), SegAccumulator(device=dev)
     mc = MarkingContrast(dev)
     cp = {m: ColorAccumulator(dev) for m in posts}
@@ -107,25 +108,28 @@ def run_variant(model, loader, dev, spec, pdir: Path | None, n_panels: int, post
         torch.cuda.synchronize()
         t0 = time.time()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            out = model(x["images"], x["rig"], x["pix_valid"], obs_valid=x["obs_valid"])
+            out = model(x["images"], x["rig"], x["pix_valid"], obs_valid=x["obs_valid"], mask_objects=mask_objects)
         torch.cuda.synchronize()
         t_model += time.time() - t0
         frames += x["images"].shape[0]
         tgt = b["rgb_t"].to(dev).float() / 255
         w = b["rgb_w"].to(dev).float()[:, None] / 255
-        obs = crop_gt01(out["obs"])
+        # subsets (seen / occluded / unseen) and the real-map baseline come from the plain camera projection, so they
+        # are the same with and without object masking; "object" = cells whose camera evidence falls on an object box
+        obs = crop_gt01(out.get("obs_unmasked", out["obs"]))
+        obj = crop_gt01(out["obj01"]) if "obj01" in out else None
         rgb, naive = crop_gt01(out["rgb"]), naive_realmap(obs)
-        cm.add(rgb, tgt, w, obs)
-        cb.add(naive, tgt, w, obs)
+        cm.add(rgb, tgt, w, obs, obj)
+        cb.add(naive, tgt, w, obs, obj)
         for k, im in (("target", tgt), ("model", rgb), ("realmap", naive)):
             mc.add(k, im, w, x["codes"])
         for m in posts:                                 # inference-time sharpening rules, same forward pass
             pr = crop_gt01(post_rgb(out, m))
-            cp[m].add(pr, tgt, w, obs)
+            cp[m].add(pr, tgt, w, obs, obj)
             mc.add("post:" + m, pr, w, x["codes"])
             del pr
         seg.add(torch.softmax(upsample_to_fine(crop_gt(out["logits"])), 1), x["codes"])
-        v = obs[:, 3:4]
+        v = crop_gt01(out["obs"])[:, 3:4]
         gsum += float((crop_gt01(out["gate"]) * v).sum())
         gn += float(v.sum())
         if "road" in out:
@@ -148,6 +152,9 @@ def main():
     ap.add_argument("--name", required=True)
     ap.add_argument("--frame-stride", type=int, default=5)
     ap.add_argument("--max-clips", type=int, default=0)
+    ap.add_argument("--objmask", default="off", choices=("off", "score", "mask"),
+                    help="object masks from the obstacle tracks (scripts/data/build_objmask.py): score = report the "
+                         "'object' subset only, mask = also keep object pixels out of the colour observation")
     ap.add_argument("--panels", type=int, default=8)
     ap.add_argument("--variants", default="nominal,cams3_split,real_3")
     ap.add_argument("--post", default="", help="comma list of tanitmap.models.color.post_rgb rules to score as well "
@@ -170,9 +177,10 @@ def main():
         pdir.mkdir(parents=True, exist_ok=True)
         if v in ("nominal", "cams3_split"):
             ds = ColorFrameDataset("eval", recs=recs, random_t=False,
-                                   frames=list(range(0, 201, a.frame_stride)))
+                                   frames=list(range(0, 201, a.frame_stride)), objmask=a.objmask != "off")
             dl = DataLoader(ds, batch_size=4, shuffle=False, num_workers=4)
-            r = run_variant(model, dl, dev, None if v == "nominal" else VIRT3, pdir, a.panels, posts)
+            r = run_variant(model, dl, dev, None if v == "nominal" else VIRT3, pdir, a.panels, posts,
+                            mask_objects=a.objmask == "mask")
             r["clips"] = len(ds.recs)
         else:
             mrecs = [r for r in available_multicam("eval", CAMS3) if has_colormap(r.sha12)]
@@ -194,6 +202,7 @@ def main():
               f" | real map L1 {bl['all']['L1']:.1f} PSNR {bl['all']['PSNR']:.2f}"
               f" | occluded {m['occluded']['L1'] or float('nan'):.1f} vs {bl['occluded']['L1'] or float('nan'):.1f}"
               f" | unseen {m['unseen']['L1'] or float('nan'):.1f} vs {bl['unseen']['L1'] or float('nan'):.1f}"
+              f" | object {m['object']['L1'] or float('nan'):.1f} vs {bl['object']['L1'] or float('nan'):.1f}"
               f" | mIoU {r['mIoU']:.3f} gate {r['gate_mean_seen']:.2f}"
               f" | paint contrast kept {r['marking_contrast']['model'].get('retention') or float('nan'):.2f}"
               f" (real map {r['marking_contrast']['realmap'].get('retention') or float('nan'):.2f})", flush=True)

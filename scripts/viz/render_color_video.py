@@ -94,9 +94,10 @@ def error_map(pred: np.ndarray, tgt: np.ndarray, w: np.ndarray) -> np.ndarray:
 
 
 @torch.no_grad()
-def run_clip(model, rec, dev, batch: int, post: str = "none", zoom: bool = False) -> list[dict]:
-    """Every frame of the clip -> display panels and per-frame errors."""
-    ds = ColorFrameDataset("eval", recs=[rec], random_t=False, frames=list(range(rec.T)))
+def run_clip(model, rec, dev, batch: int, post: str = "none", zoom: bool = False, objmask: bool = False) -> list[dict]:
+    """Every frame of the clip -> display panels and per-frame errors.  objmask: keep the object boxes of the obstacle
+    tracks out of the colour observation (the real-map panel stays the plain camera projection)."""
+    ds = ColorFrameDataset("eval", recs=[rec], random_t=False, frames=list(range(rec.T)), objmask=objmask)
     dl = DataLoader(ds, batch_size=batch, shuffle=False, num_workers=4)
     prep = (model.cfg.extra or {}).get("prep")
     out_frames = []
@@ -104,7 +105,7 @@ def run_clip(model, rec, dev, batch: int, post: str = "none", zoom: bool = False
         x = prepare_eval_rig(b, dev, None, prep)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             out = model(x["images"], x["rig"], x["pix_valid"], obs_valid=x["obs_valid"])
-        obs = crop_gt01(out["obs"])
+        obs = crop_gt01(out.get("obs_unmasked", out["obs"]))
         pred = crop_gt01(post_rgb(out, post)).float()
         naive = naive_realmap(obs)
         tgt = b["rgb_t"].to(dev).float() / 255
@@ -263,6 +264,8 @@ def main():
     ap.add_argument("--post", default="none", help="inference-time rule (tanitmap.models.color.post_rgb)")
     ap.add_argument("--layout", default="full", choices=("full", "zoom"),
                     help="full: 5 panels, 100 m x 60 m at 0.2 m/px; zoom: 3 panels, 48 m x 20 m at 0.05 m/px")
+    ap.add_argument("--objmask", action="store_true", help="mask objects (obstacle-track boxes) out of the colour "
+                                                           "observation (scripts/data/build_objmask.py)")
     a = ap.parse_args()
     sha, dev = a.clip, "cuda"
     rec = next((r for r in available("eval") if r.sha12 == sha), None)
@@ -273,14 +276,14 @@ def main():
     model.eval()
     name = Path(a.ckpt).parent.name
     zoom = a.layout == "zoom"
-    F = run_clip(model, rec, dev, a.batch, a.post, zoom)
+    F = run_clip(model, rec, dev, a.batch, a.post, zoom, a.objmask)
     if a.max_frames:
         F = F[:a.max_frames]
     n = len(F)
     L1 = {k: [f["L1"][k] for f in F] for k in ("model", "real")}
     L1o = {k: [f["L1_occ"][k] for f in F] for k in ("model", "real")}
 
-    tag = name + ("" if a.post in ("", "none") else f"__{a.post}") + ("__zoom" if zoom else "")
+    tag = name + ("" if a.post in ("", "none") else f"__{a.post}") + ("__objmask" if a.objmask else "") +         ("__zoom" if zoom else "")
     out = Path(a.out) if a.out else paths.MEDIA / "videos" / f"{sha}__color__{tag}.mp4"
     out.parent.mkdir(parents=True, exist_ok=True)
     import imageio_ffmpeg

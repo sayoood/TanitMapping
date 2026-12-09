@@ -44,12 +44,14 @@ RUNS = {
     "color_v2": "road only, blurred markings",
     "color_v2_re": "color_v2 re-scored on the ego-road targets",
     "color_v3": "sharper near markings",
-    "color_v4": "night-glare-free targets, asphalt-lit relight, marking copy, trained with synthetic occluders (coming)",
+    "color_v4": "night-glare-free targets, asphalt-lit relight, marking copy, trained with synthetic occluders",
+    "color_v5": "colour v4 trained on with the obstacle-track boxes masked out of what it observes (coming)",
 }
 
 RULES = {
     "pg0.05_0.25": "lane-marking copy",
     "sr15np_pg": "marking copy with lighting correction of the surrounding asphalt (latest)",
+    "objmask": "vehicles and people masked out of the observation with the obstacle-track boxes",
     "sharp": "same as sr15np_pg plus an occluder guard",
 }
 
@@ -68,6 +70,10 @@ CHECK_DIRS = {
                         "output with the occluder guard."),
     "diag_color/occl/aug": ("Synthetic occluders", "Camera images of one training batch with the boxes pasted in for "
                             "colour v4 (the target stays the clean road)."),
+    "objmask": ("Object masks", "Front camera (top) and the obstacle-track boxes projected into it (bottom, red): the "
+                "pixels kept out of the colour observation."),
+    "lidar": ("LiDAR label check", "Labels (forward up) with the LiDAR's solid structure whitened and the occupied cells "
+              "of moving vehicles (magenta) and other boxes (cyan) outlined; darkened cells are not checked."),
 }
 
 _CLIP = re.compile(r"^[0-9a-f]{12}$")

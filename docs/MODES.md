@@ -128,7 +128,14 @@ match Mode 1. Its strength is the area the car has already seen up close: beside
   included, because the target and the camera agree almost everywhere. Colour v4 trains with synthetic
   occluders: boxes pasted into the camera images, standing on the road (crops of other scenes, or flat
   car-coloured blocks with a shadow), while the target stays the clean road. The model must then rebuild the
-  road under anything that does not belong to it.
+  road under anything that does not belong to it. That did not carry over to real vehicles: the smears stayed.
+- **Object masks (colour v5).** The corpus has autolabelled 3D boxes of the vehicles, people and riders in every
+  clip. Each box is moved to the camera time (the ego pose is interpolated at the box's own time stamp, the track
+  in the world), projected through the clip's front camera, and its outline is removed from what the colour head
+  observes. Under a box the camera pixel is never copied; the head must generate the road. Colour v5 is trained
+  this way, so it learns to fill box-shaped holes. On a vehicle, a detector supplies such boxes; here they come
+  from the corpus and stand for it. The colour evaluation also scores the cells whose camera evidence falls on a
+  box.
 - **Limits.** A single frame resolves lane markings to a few tens of metres. Farther out, one image row covers
   metres of road and the ground-plane projection error exceeds a cell. The whole-clip target looks sharp there
   only because it uses later, closer frames.
@@ -151,7 +158,12 @@ current frame: the band beside the car and, with the behind-the-car extension, t
   one cell beside its true position as a full miss, although the line is usable.
 - **Behind the car (Mode 2 and Mode 3):** mean IoU, tolerance F1 and coverage (the share of labelled cells the map
   has) in the 30 m behind the car, against the clip's world-frame label map.
-- **Colour:** mean absolute colour error on target cells (all, seen, occluded, unseen), against the classic
-  "real map" (the current frame projected on the ground), and the share of lane-marking contrast a map keeps, by
-  range.
+- **Colour:** mean absolute colour error on target cells (all, seen, occluded, unseen, and cells whose camera
+  evidence falls on an object box), against the classic "real map" (the current frame projected on the ground),
+  and the share of lane-marking contrast a map keeps, by range.
+- **Independent check with LiDAR:** the corpus LiDAR ground truth (occupancy of 0.5 m cells, 0.3 to 3 m above the
+  road; a reference only, never a model input) checks the labels and the maps on the same cells: how often a road
+  label lies on solid structure (guard rail, wall, vegetation), how much of the ground under moving traffic is
+  labelled road, and how often a structure bordering the road carries a non-drivable-edge label within 0.5 m.
+  It measures label noise, so part of a model's apparent error can be attributed to the labels.
 - **Visual:** evidence videos in the studio's Media page.

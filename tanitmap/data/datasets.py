@@ -115,12 +115,15 @@ class ColorFrameDataset(FrameDataset):
     rgb_w (1000, 600) uint8 weight, both in the GT raster convention.  Only clips with a colour mosaic."""
 
     def __init__(self, split: str = "train", stride: int = 2, recs=None, random_t: bool = True,
-                 frames: list[int] | None = None):
+                 frames: list[int] | None = None, objmask: bool = False):
+        """objmask: also return veh (H, W) uint8, the frame's object mask from the obstacle tracks
+        (tanitmap/data/objmask.py; all zero for clips without one)."""
         from .colormap import has_colormap
         recs = recs if recs is not None else available(split)
         super().__init__(split, stride, [r for r in recs if has_colormap(r.sha12)], random_t, frames)
         self._mosaics: dict = {}
         self._ego: dict = {}
+        self.objmask = objmask
 
     def __getitem__(self, i):
         from .colormap import ColorMosaic, target_weight
@@ -135,6 +138,11 @@ class ColorFrameDataset(FrameDataset):
         s["rgb_t"] = torch.from_numpy(rgb).permute(2, 0, 1).contiguous()
         s["rgb_w"] = torch.from_numpy(target_weight(conf, dmax, s["codes"].numpy()))
         s["ego"] = torch.from_numpy(self.ego(s["clip"], tuple(s["img"].shape[-2:])))
+        if self.objmask:
+            from . import objmask
+            h = self.clips[s["clip"]].img.header
+            s["veh"] = torch.from_numpy(objmask.rasterise(objmask.load(sha), s["t"], tuple(s["img"].shape[-2:]),
+                                                          h["scale"], h.get("crop_top") or 0))
         return s
 
     def ego(self, ci: int, size: tuple[int, int]) -> np.ndarray:

@@ -19,7 +19,7 @@ import torch
 
 BANDS = ((0, 200), (200, 400), (400, 600), (600, 1000))       # GT rows at 0.1 m: 0-20, 20-40, 40-60, 60-100 m
 BAND_NAMES = ("0-20m", "20-40m", "40-60m", "60-100m")
-SUBSETS = ("all", "seen", "occluded", "unseen")
+SUBSETS = ("all", "seen", "occluded", "unseen", "object")
 PAINT = (2, 3, 4)                                               # lane line, crosswalk, arrow / text
 ASPHALT = 1
 
@@ -80,14 +80,16 @@ class ColorAccumulator:
         self.s = torch.zeros(len(SUBSETS), len(BANDS), 3, dtype=torch.float64, device=device)   # sum w|e|, w e^2, w
 
     @torch.no_grad()
-    def add(self, pred, tgt, w, obs):
-        """pred, tgt (B, 3, 1000, 600) in [0, 1]; w (B, 1, 1000, 600) in [0, 1]; obs (B, 5, 1000, 600)."""
+    def add(self, pred, tgt, w, obs, obj=None):
+        """pred, tgt (B, 3, 1000, 600) in [0, 1]; w (B, 1, 1000, 600) in [0, 1]; obs (B, 5, 1000, 600);
+        obj (B, 1, 1000, 600): share of the cell's camera evidence on an object (obstacle tracks), or None."""
         pred, tgt, w = pred.float(), tgt.float(), w.float()
         ae = (pred - tgt).abs().mean(1, keepdim=True)
         se = ((pred - tgt) ** 2).mean(1, keepdim=True)
         seen = obs[:, 3:4] > 0.5
         occl = seen & ((obs[:, :3].float() - tgt).abs().mean(1, keepdim=True) > 0.15)
-        masks = {"all": torch.ones_like(seen), "seen": seen, "occluded": occl, "unseen": ~seen}
+        masks = {"all": torch.ones_like(seen), "seen": seen, "occluded": occl, "unseen": ~seen,
+                 "object": (obj > 0.5) if obj is not None else torch.zeros_like(seen)}
         for i, k in enumerate(SUBSETS):
             wm = w * masks[k]
             for j, (r0, r1) in enumerate(BANDS):

@@ -91,18 +91,23 @@ def native_to_ref(img: torch.Tensor, rig: dict, in_scale: float):
 def attach_ego(batch: dict, img: torch.Tensor) -> torch.Tensor:
     """Append the not-ego-body indicator (batch["ego"], 1 = ego body) as a 4th image channel, so that every
     geometric step of the input preparation (mirror, virtual re-rendering, scaling, band, crop) applies to it
-    exactly as to the image.  No-op without batch["ego"] (only the colour track loads it)."""
+    exactly as to the image.  No-op without batch["ego"] (only the colour track loads it).  With batch["veh"] (object
+    mask from the obstacle tracks, 1 = object) a 5th channel carries it the same way."""
     if "ego" not in batch:
         return img
     e = batch["ego"].to(img.device, non_blocking=True).float()
-    return torch.cat([img, 1 - e.unsqueeze(-3)], -3)
+    img = torch.cat([img, 1 - e.unsqueeze(-3)], -3)
+    if "veh" in batch:
+        img = torch.cat([img, batch["veh"].to(img.device, non_blocking=True).float().unsqueeze(-3)], -3)
+    return img
 
 
 def split_ego(images: torch.Tensor):
-    """(B, N, C, H, W) -> images (B, N, 3, H, W) and obs_valid (B, N, 1, H, W), or None when C == 3."""
+    """(B, N, C, H, W) -> images (B, N, 3, H, W) and obs_valid (B, N, C - 3, H, W), or None when C == 3: channel 0 =
+    not the ego body, channel 1 (if present) = object (Mapper.forward masks objects out of the colour observation)."""
     if images.shape[2] == 3:
         return images, None
-    return images[:, :, :3].contiguous(), images[:, :, 3:4].contiguous()
+    return images[:, :, :3].contiguous(), images[:, :, 3:].contiguous()
 
 
 def photometric(x: torch.Tensor, gen=None) -> torch.Tensor:
