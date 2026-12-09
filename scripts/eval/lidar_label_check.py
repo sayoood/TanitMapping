@@ -20,6 +20,9 @@ Reported, for the GT and for each model's map on the same cells:
   per class and range band, the share of static cells (a road-surface label on a static cell: the road label
     reaches onto a structure, or a LiDAR artefact; edge, verge and no-class labels are expected there);
   road_on_static     of all static cells, the share labelled road surface;
+  road_static_rate   of the road-surface cells, the share on static cells; "_interior": road cells whose 3 x 3
+                     neighbourhood is road too (a 0.5 m cell on the road border holds road and the wall or post
+                     beside it; inside the road a static cell is a label error or a LiDAR artefact);
   road_under_moving  of the cells under moving traffic, the share labelled road surface (holes in the road label
                      where traffic hid the ground);
   edge_at_barrier    of the static cells next to free road (a structure bordering the road: guard rail, wall, high
@@ -106,8 +109,11 @@ class Acc:
     def __init__(self):
         self.n = np.zeros((N_CLASSES, len(BANDS), len(STATES)), np.int64)   # class x band x state
         self.barrier = np.zeros((len(BANDS), 2), np.int64)                   # band x {barrier cells, with edge}
+        self.interior = np.zeros((len(BANDS), 2), np.int64)                  # band x {interior road, static}
 
     def add(self, cls, edge, state, valid, band, barrier):
+        road = valid & ROAD[cls]
+        inner = road & (cv2.erode(road.astype(np.uint8), K3, borderValue=0) > 0)
         for b in range(len(BANDS)):
             v = valid & (band == b)
             for s in range(len(STATES)):
@@ -116,6 +122,8 @@ class Acc:
                     self.n[:, b, s] += np.bincount(cls[vv], minlength=N_CLASSES)[:N_CLASSES]
             bb = barrier & (band == b)
             self.barrier[b] += (int(bb.sum()), int((bb & dil(edge)).sum()))
+            ib = inner & (band == b)
+            self.interior[b] += (int(ib.sum()), int((ib & (state == 0)).sum()))
 
     def summary(self) -> dict:
         n = self.n
@@ -135,6 +143,9 @@ class Acc:
         out["road_static_rate"] = float(st[ROAD].sum() / max(1, tot[ROAD].sum()))
         out["road_static_rate_by_band"] = [float(st[ROAD, b].sum() / max(1, tot[ROAD, b].sum()))
                                            for b in range(len(BANDS))]
+        it = self.interior
+        out["road_static_rate_interior"] = float(it[:, 1].sum() / max(1, it[:, 0].sum()))
+        out["road_static_rate_interior_by_band"] = [float(it[b, 1] / max(1, it[b, 0])) for b in range(len(BANDS))]
         out["road_under_moving"] = float(mv[ROAD].sum() / max(1, mv.sum()))
         out["road_under_moving_by_band"] = [float(mv[ROAD, b].sum() / max(1, mv[:, b].sum()))
                                             for b in range(len(BANDS))]
@@ -245,7 +256,7 @@ def main():
     out.write_text(json.dumps(res, indent=1))
     for k, v in res["maps"].items():
         print(f"{k:22s} road-on-static {v['road_on_static']:.3f} {[round(x, 3) for x in v['road_on_static_by_band']]}"
-              f" | road static-rate {v['road_static_rate']:.4f}"
+              f" | road static-rate {v['road_static_rate']:.4f} interior {v['road_static_rate_interior']:.4f}"
               f" | road under moving {v['road_under_moving']:.3f} parked {v['road_under_parked']:.3f}"
               f" | edge at barrier {v['edge_at_barrier']:.3f} {[round(x, 3) for x in v['edge_at_barrier_by_band']]}",
               flush=True)

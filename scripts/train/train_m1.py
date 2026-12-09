@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -98,6 +99,11 @@ def main():
     ap.add_argument("--freeze-stages", type=int, default=2, help="frozen backbone stages (0 = all trainable)")
     ap.add_argument("--near02", type=float, default=0.0,
                     help="> 0: lift stride-4 features also to the 0.2 m grid for x < NEAR02 metres")
+    ap.add_argument("--w-thin", type=float, default=0.0,
+                    help="weight of the thin-class tolerance soft-F1 loss (losses.thin_f1_loss), as in train_m2")
+    ap.add_argument("--clip-frac", type=float, default=1.0,
+                    help="< 1: train on this fixed share of the training clips (data-scaling test); the subset is "
+                         "chosen by a hash of the clip id, independent of the seed and of the hold-out split")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -150,9 +156,15 @@ def main():
     cw = torch.tensor(cw_list, device=dev)
 
 
+    def in_subset(sha12: str) -> bool:
+        h = int(hashlib.sha256(f"clipfrac:{sha12}".encode()).hexdigest()[:8], 16)
+        return h < args.clip_frac * 0x100000000
+
     def train_recs():
         tr, _ = train_val_split(available("train", source=args.source))
-        return [r for r in tr if r.rig == args.rig_filter] if args.rig_filter else tr
+        if args.rig_filter:
+            tr = [r for r in tr if r.rig == args.rig_filter]
+        return [r for r in tr if in_subset(r.sha12)] if args.clip_frac < 1.0 else tr
 
     def make_loader():
         recs = train_recs()
@@ -190,15 +202,16 @@ def main():
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 out = model(x["images"], x["rig"], x["pix_valid"])
             L = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw,
-                         dice_per_frame=args.dice_per_frame)
+                         dice_per_frame=args.dice_per_frame, w_thin=args.w_thin)
             opt.zero_grad(set_to_none=True)
             L["loss"].backward()
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             ema.update(model, step)
             step += 1
-            for k in ("loss", "ce", "dice", "cov"):
-                agg[k] = agg.get(k, 0.0) + float(L[k])
+            for k in ("loss", "ce", "dice", "cov", "thin"):
+                if k in L:
+                    agg[k] = agg.get(k, 0.0) + float(L[k])
             agg["n"] = agg.get("n", 0) + 1
             if step % 50 == 0:
                 dt = time.time() - t_last
