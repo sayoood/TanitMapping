@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Mode-1 recipe tests, after the colour pipeline.  Same protocol as the ablations: m1_v1's LR schedule
-# (--steps 40000) stopped at --stop-at, from the Stage-0 map prior, compared with m1_v1's snapshot at that step.
+# Mode-1 long run and recipe tests, after the colour pipeline.
+# First (LONG_STEPS > 0), the long run m1_v2: all training clips, the combined recipe below, LONG_STEPS steps on its
+# own cosine schedule (m1_v1: 40k), snapshots every quarter.  It is scored on the hold-out set at half and full
+# length and on the core suite (ckpt_best).
+# Then the 16k tests.  Same protocol as the ablations: m1_v1's LR schedule (--steps 40000) stopped at --stop-at,
+# from the Stage-0 map prior, compared with m1_v1's snapshot at that step.
 #   m1r_seed1 : m1_v1's recipe with seed 1 (run-to-run noise)
 #   m1r_pv03  : 30 % virtual camera renders instead of 70 %
 #   m1r_half  : half of the training clips (data-scaling test)
@@ -10,7 +14,8 @@
 # on the camera-agnosticism suite.  The baselines (m1_v1 at 16k and 40k, m1x_1080 and m1_nojfe at 16k) are
 # re-scored the same way, with the current runner (tolerance F1).
 #
-#   WAIT_PID=<colour pipeline pid> setsid nohup bash scripts/pipeline_recipe.sh < /dev/null > ../../logs/recipe.out 2>&1 &
+#   WAIT_PID=<colour pipeline pid> LONG_STEPS=80000 setsid nohup bash scripts/pipeline_recipe.sh < /dev/null \
+#     > ../../logs/recipe.out 2>&1 &
 set -u
 cd "$(dirname "$0")/.."
 PY=../../venv/bin/python
@@ -68,6 +73,20 @@ else
 fi
 rm -rf "${R:?}/m1r_smoke"
 
+COMBO=(--source b1080 --in-scale 1.25 --backbone dinov3_convnext_small --no-jfe --w-thin 0.5)
+LONG_STEPS=${LONG_STEPS:-0}
+if [ "$LONG_STEPS" -gt 0 ] && [ "$NEW_OK" = 1 ]; then
+  Q=$((LONG_STEPS / 4))
+  gate "${COMBO_GB:-38}"
+  step "$PY" scripts/train/train_m1.py --run m1_v2 --steps "$LONG_STEPS" --snapshot-every "$Q" \
+    --init-bev "$PRIOR" "${COMBO[@]}"
+  (hold "runs/m1_v2/ckpt_s$((2 * Q)).pt" "m1_v2_fs10_s$((2 * Q))"
+   hold "runs/m1_v2/ckpt_s$LONG_STEPS.pt" "m1_v2_fs10_s$LONG_STEPS"
+   eval_gate
+   step "$PY" scripts/eval/run_eval.py --suite core --ckpt runs/m1_v2/ckpt_best.pt --name m1_v2) &
+  log "recipe: long run done"
+fi
+
 train m1r_seed1 18 --seed 1
 hold "runs/m1r_seed1/$S" "m1r_seed1_fs10_s$STOP" &
 
@@ -78,8 +97,7 @@ if [ "$NEW_OK" = 1 ]; then
   train m1r_half 18 --clip-frac 0.5
   hold "runs/m1r_half/$S" "m1r_half_fs10_s$STOP" &
 
-  train m1r_combo "${COMBO_GB:-38}" --source b1080 --in-scale 1.25 --backbone dinov3_convnext_small --no-jfe \
-    --w-thin 0.5
+  train m1r_combo "${COMBO_GB:-38}" "${COMBO[@]}"
   (hold "runs/m1r_combo/$S" "m1r_combo_fs10_s$STOP"; agn "runs/m1r_combo/$S" "m1r_combo_s$STOP") &
 fi
 wait
