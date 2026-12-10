@@ -3,6 +3,11 @@
 # First (LONG_STEPS > 0), the long run m1_v2: all training clips, the combined recipe below, LONG_STEPS steps on its
 # own cosine schedule (m1_v1: 40k), snapshots every quarter.  It is scored on the hold-out set at half and full
 # length and on the core suite (ckpt_best).
+# Next (M2_STEPS > 0), Mode 2 on top of m1_v2: m2_v3, from m1_v2's best checkpoint with the thin-class loss, scored
+# on the core and real-rig suites.  8 frames per step (2 sequences x 4-frame chunks, 4 chunks) instead of m2_v2's
+# 18 (3 x 6): m1_v2's frames take twice m1_v1's memory, and 8 frames is what m1_v2 itself trains with.
+# RESUME_LONG_PID=<pid of a running m1_v2 training> restarts this queue around that run (to change what follows
+# it): the re-scores and the smoke, which ran in the first start, are skipped, and the queue waits for that pid.
 # Then the 16k tests.  Same protocol as the ablations: m1_v1's LR schedule (--steps 40000) stopped at --stop-at,
 # from the Stage-0 map prior, compared with m1_v1's snapshot at that step.
 #   m1r_seed1 : m1_v1's recipe with seed 1 (run-to-run noise)
@@ -14,8 +19,8 @@
 # on the camera-agnosticism suite.  The baselines (m1_v1 at 16k and 40k, m1x_1080 and m1_nojfe at 16k) are
 # re-scored the same way, with the current runner (tolerance F1).
 #
-#   WAIT_PID=<colour pipeline pid> LONG_STEPS=80000 setsid nohup bash scripts/pipeline_recipe.sh < /dev/null \
-#     > ../../logs/recipe.out 2>&1 &
+#   WAIT_PID=<colour pipeline pid> LONG_STEPS=80000 M2_STEPS=30000 setsid nohup bash scripts/pipeline_recipe.sh \
+#     < /dev/null > ../../logs/recipe.out 2>&1 &
 set -u
 cd "$(dirname "$0")/.."
 PY=../../venv/bin/python
@@ -58,33 +63,62 @@ train() {
     --init-bev "$PRIOR" "$@"
 }
 
-(hold "runs/m1_v1/$S" "m1_v1_fs10_s$STOP"; hold runs/m1_v1/ckpt_s40000.pt m1_v1_fs10_s40000
- hold "runs/m1x_1080/$S" "m1x_1080_fs10_s$STOP"; hold "runs/m1_nojfe/$S" "m1_nojfe_fs10_s$STOP") &
-
-# the two new options (--clip-frac, --w-thin) for three steps; the combined recipe's other options ran before
-gate 18
+RESUME=${RESUME_LONG_PID:-}
 NEW_OK=1
-if step "$PY" scripts/train/train_m1.py --run m1r_smoke --steps 40000 --stop-at 3 --snapshot-every 0 --workers 2 \
-    --init-bev "$PRIOR" --clip-frac 0.5 --w-thin 0.5; then
-  log "recipe: smoke ok, $(grep -o '"train_clips": [0-9]*' "$R/m1r_smoke/log.jsonl" | head -n 1)"
+if [ -z "$RESUME" ]; then
+  (hold "runs/m1_v1/$S" "m1_v1_fs10_s$STOP"; hold runs/m1_v1/ckpt_s40000.pt m1_v1_fs10_s40000
+   hold "runs/m1x_1080/$S" "m1x_1080_fs10_s$STOP"; hold "runs/m1_nojfe/$S" "m1_nojfe_fs10_s$STOP") &
+
+  # the two new options (--clip-frac, --w-thin) for three steps; the combined recipe's other options ran before
+  gate 18
+  if step "$PY" scripts/train/train_m1.py --run m1r_smoke --steps 40000 --stop-at 3 --snapshot-every 0 --workers 2 \
+      --init-bev "$PRIOR" --clip-frac 0.5 --w-thin 0.5; then
+    log "recipe: smoke ok, $(grep -o '"train_clips": [0-9]*' "$R/m1r_smoke/log.jsonl" | head -n 1)"
+  else
+    NEW_OK=0
+    log "recipe: smoke FAILED, skipping m1r_half and m1r_combo"
+  fi
+  rm -rf "${R:?}/m1r_smoke"
 else
-  NEW_OK=0
-  log "recipe: smoke FAILED, skipping m1r_half and m1r_combo"
+  log "recipe: resumed around the running m1_v2 (pid $RESUME); re-scores and smoke ran in the first start"
 fi
-rm -rf "${R:?}/m1r_smoke"
 
 COMBO=(--source b1080 --in-scale 1.25 --backbone dinov3_convnext_small --no-jfe --w-thin 0.5)
 LONG_STEPS=${LONG_STEPS:-0}
 if [ "$LONG_STEPS" -gt 0 ] && [ "$NEW_OK" = 1 ]; then
   Q=$((LONG_STEPS / 4))
-  gate "${COMBO_GB:-38}"
-  step "$PY" scripts/train/train_m1.py --run m1_v2 --steps "$LONG_STEPS" --snapshot-every "$Q" \
-    --init-bev "$PRIOR" "${COMBO[@]}"
+  LONG_OK=1
+  if [ -n "$RESUME" ]; then
+    while kill -0 "$RESUME" 2> /dev/null; do sleep 120; done
+    if [ -f "$R/m1_v2/ckpt_s$LONG_STEPS.pt" ]; then
+      log "OK    m1_v2 (pid $RESUME) reached $LONG_STEPS steps"
+    else
+      log "FAIL  m1_v2 (pid $RESUME) ended before $LONG_STEPS steps"
+      LONG_OK=0
+    fi
+  else
+    gate "${COMBO_GB:-38}"
+    step "$PY" scripts/train/train_m1.py --run m1_v2 --steps "$LONG_STEPS" --snapshot-every "$Q" \
+      --init-bev "$PRIOR" "${COMBO[@]}" || LONG_OK=0
+  fi
   (hold "runs/m1_v2/ckpt_s$((2 * Q)).pt" "m1_v2_fs10_s$((2 * Q))"
    hold "runs/m1_v2/ckpt_s$LONG_STEPS.pt" "m1_v2_fs10_s$LONG_STEPS"
    eval_gate
    step "$PY" scripts/eval/run_eval.py --suite core --ckpt runs/m1_v2/ckpt_best.pt --name m1_v2) &
   log "recipe: long run done"
+
+  M2_STEPS=${M2_STEPS:-0}
+  if [ "$M2_STEPS" -gt 0 ] && [ "$LONG_OK" = 1 ]; then
+    gate "${COMBO_GB:-38}"
+    if step "$PY" scripts/train/train_m2.py --run m2_v3 --init "$R/m1_v2/ckpt_best.pt" --steps "$M2_STEPS" \
+        --bs 2 --len 4 --chunks 4 --w-thin 0.5; then
+      (eval_gate
+       step "$PY" scripts/eval/run_eval.py --suite core --ckpt runs/m2_v3/ckpt_best.pt --name m2_v3
+       eval_gate
+       step "$PY" scripts/eval/run_eval.py --suite realcams --ckpt runs/m2_v3/ckpt_best.pt --name m2_v3) &
+    fi
+    log "recipe: Mode 2 on m1_v2 done"
+  fi
 fi
 
 train m1r_seed1 18 --seed 1
