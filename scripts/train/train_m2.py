@@ -87,6 +87,10 @@ def main():
                     help="weight of the thin-class tolerance soft-F1 loss (tanitmap/train/losses.py; m2_v2: 0.5)")
     ap.add_argument("--init-m2", default="", help="start from this Mode-2 checkpoint (its EMA weights); --init still "
                                                   "gives the configuration")
+    ap.add_argument("--p-native", type=float, default=0.0,
+                    help="share of the batches drawn from the native-resolution band packs (b1080), whose training "
+                         "clips keep every 4th row: windows at 0.4 s instead of 0.1-0.3 s.  The checkpoint then "
+                         "reads the native source")
     args = ap.parse_args()
     dev = "cuda"
     torch.manual_seed(args.seed)
@@ -94,11 +98,14 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
     sd = torch.load(args.init, map_location="cpu", weights_only=False)
     cfg = MapperConfig(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in sd["cfg"].items()})
-    # the Mode-1 data preparation carries over (band, input scale).  Mode 2 trains on 10 Hz windows, which only the
-    # 960x540 packs hold (the native-resolution band keeps every 4th row of a training clip), so a native source
-    # is dropped: input scales are defined on the 960-pixel reference and keep their meaning
+    # the Mode-1 data preparation carries over (band, input scale).  10 Hz windows exist only in the 960x540 packs
+    # (the native-resolution band keeps every 4th row of a training clip), so without --p-native a native source is
+    # dropped.  Input scales are defined on the 960-pixel reference, so both sources give the same network input size
     prep = dict((cfg.extra or {}).get("prep") or {})
-    if prep.pop("source", None):
+    if args.p_native > 0:
+        prep["source"] = "b1080"
+        cfg.extra = {**(cfg.extra or {}), "prep": prep}
+    elif prep.pop("source", None):
         cfg.extra = {**{k: v for k, v in cfg.extra.items() if k != "prep"}, **({"prep": prep} if prep else {})}
     prep = prep or None
     m1_args = {}                                    # the Mode-1 run's training augmentation ranges
@@ -128,93 +135,102 @@ def main():
         opt.load_state_dict(s["opt"])
         step = s["step"]
     cw = torch.tensor(class_weights(), device=dev)
-    ds = SequenceDataset("train", length=args.len * args.chunks, steps=(1, 2, 3), recs=train_val_split(available("train"))[0],
-                         windows_per_clip=8)
-    dl = DataLoader(ds, batch_size=args.bs, shuffle=True, num_workers=args.workers, drop_last=True,
-                    persistent_workers=True, prefetch_factor=2, collate_fn=None)
+
+    def batches(source: str, steps: tuple):
+        ds = SequenceDataset("train", length=args.len * args.chunks, steps=steps, windows_per_clip=8, source=source,
+                             recs=train_val_split(available("train", source=source))[0])
+        dl = DataLoader(ds, batch_size=args.bs, shuffle=True, num_workers=args.workers, drop_last=True,
+                        persistent_workers=True, prefetch_factor=2, collate_fn=None)
+        run.log({"event": "data", "source": source or "960", "seqs": len(ds)})
+        while True:
+            yield from dl
+
+    grid, native = batches("", (1, 2, 3)), batches("b1080", (1,))         # workers start with the first batch
     aug = AugConfig(p_virtual=args.p_virtual,
                     scale_range=tuple(float(v) for v in m1_args.get("scale_range", "0.6,1.0").split(",")),
                     widths=tuple(int(v) for v in m1_args.get("virt_widths", "640,768,896").split(",")))
     gen = torch.Generator().manual_seed(args.seed + 17 + step)
-    run.log({"event": "start", "seqs": len(ds)})
+    run.log({"event": "start"})
     model.train()
     t_last = time.time()
     agg = {}
     while step < args.steps:
-        for b in dl:
+        is_native = args.p_native > 0 and float(torch.rand(1, generator=gen)) < args.p_native
+        b = next(native if is_native else grid)
+        Ltot = b["img"].shape[1]
+        Lc = args.len                                                 # frames per truncated-BPTT chunk
+        P = b["pose"].to(dev).double()
+        T_true = rel_pose(P).float()                                  # (B, Ltot, 3, 3)
+        dt = (b["t_us"][:, 1:] - b["t_us"][:, :-1]).float().to(dev) / 1e6
+        dt = torch.cat([torch.zeros_like(dt[:, :1]), dt], 1)
+        seq_seed = int(torch.randint(1 << 30, (1,), generator=gen))
+        state = None
+        mirrored = None
+        M = torch.diag(torch.tensor([1.0, -1.0, 1.0], device=dev))
+        for c0 in range(0, Ltot, Lc):                                 # the state runs on across chunks
             if step >= args.steps:
                 break
-            Ltot = b["img"].shape[1]
-            Lc = args.len                                                 # frames per truncated-BPTT chunk
-            P = b["pose"].to(dev).double()
-            T_true = rel_pose(P).float()                                  # (B, Ltot, 3, 3)
-            dt = (b["t_us"][:, 1:] - b["t_us"][:, :-1]).float().to(dev) / 1e6
-            dt = torch.cat([torch.zeros_like(dt[:, :1]), dt], 1)
-            seq_seed = int(torch.randint(1 << 30, (1,), generator=gen))
-            state = None
-            mirrored = None
-            M = torch.diag(torch.tensor([1.0, -1.0, 1.0], device=dev))
-            for c0 in range(0, Ltot, Lc):                                 # the state runs on across chunks
-                if step >= args.steps:
-                    break
-                lr = cosine_lr(step, args.steps, args.warmup, args.lr)
-                for g in opt.param_groups:
-                    g["lr"] = lr * g["lr_mult"]
-                if state is not None:                                     # truncate the gradient, keep the memory
-                    state = {k: (v.detach() if torch.is_tensor(v) else v) for k, v in state.items()}
-                losses, pose_l = [], []
-                for t in range(c0, min(Ltot, c0 + Lc)):
-                    bt = {k: v[:, t] for k, v in b.items() if torch.is_tensor(v) and v.ndim >= 2 and v.shape[1] == Ltot}
-                    g_t = torch.Generator().manual_seed(seq_seed)         # same rig / ISP / mirror for the sequence
-                    x = prepare(bt, dev, train=True, aug=aug, gen=g_t, prep=prep)
-                    if mirrored is None:
-                        mirrored = x["mirrored"]
-                    Tt = torch.where(mirrored.view(-1, 1, 1), M @ T_true[:, t] @ M, T_true[:, t])
-                    Tn = noisy(Tt, gen, args.noise) if t > 0 else None
-                    with torch.autocast("cuda", dtype=torch.bfloat16):
-                        out, state = model.step(x["images"], x["rig"], state, Tn, dt[:, t], x["pix_valid"])
-                    Lm = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw,
-                                  w_thin=args.w_thin)
-                    if "thin" in Lm:
-                        agg["thin"] = agg.get("thin", 0.0) + float(Lm["thin"])
-                        agg["n_thin"] = agg.get("n_thin", 0) + 1
-                    losses.append((0.5 + 0.5 * t / max(1, Ltot - 1)) * Lm["loss"])
-                    if t > 0 and "dpose" in state:
-                        target = se2_params(Tt @ torch.linalg.inv(Tn))
-                        mu, ls = state["dpose"], state["dpose_logstd"]
-                        scale = torch.tensor([1.0, 1.0, 20.0], device=dev)  # 1 rad ~ 20 m in the loss
-                        pose_l.append((0.5 * ((target - mu) * scale / ls.exp()) ** 2 + ls).mean())
-                        agg["pose_err_m"] = agg.get("pose_err_m", 0.0) + float((target[:, :2] - mu[:, :2]).norm(dim=-1).mean())
-                        agg["noise_m"] = agg.get("noise_m", 0.0) + float(target[:, :2].norm(dim=-1).mean())
-                        agg["n_pose"] = agg.get("n_pose", 0) + 1
-                loss = torch.stack(losses).mean()
-                if pose_l:
-                    loss = loss + args.w_pose * torch.stack(pose_l).mean()
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                opt.step()
-                ema.update(model, step)
-                step += 1
-                agg["loss"] = agg.get("loss", 0.0) + float(loss.detach())
-                agg["n"] = agg.get("n", 0) + 1
-                if step % 25 == 0:
-                    dtm = time.time() - t_last
-                    t_last = time.time()
-                    rec = {"step": step, "lr": lr, "loss": agg["loss"] / agg["n"], "gnorm": float(gn), "it_s": 25 / dtm,
-                           "mem_GB": torch.cuda.max_memory_allocated() / 1e9, "seq_len": Ltot, "chunk": Lc}
-                    if agg.get("n_thin"):
-                        rec["thin"] = agg["thin"] / agg["n_thin"]
-                    if agg.get("n_pose"):
-                        rec["pose_err_m"] = agg["pose_err_m"] / agg["n_pose"]
-                        rec["noise_m"] = agg["noise_m"] / agg["n_pose"]
-                    run.log(rec)
-                    run.progress(step, args.steps, loss=rec["loss"])
-                    agg = {}
-                if step % args.ckpt_every == 0 or step == args.steps:
-                    run.save({"model": model.state_dict(), "ema": ema.model.state_dict(), "opt": opt.state_dict(),
-                              "step": step, "cfg": asdict(cfg)}, "ckpt_last.pt")
-                    run.save({"ema": ema.model.state_dict(), "step": step, "cfg": asdict(cfg)}, "ckpt_best.pt")
+            lr = cosine_lr(step, args.steps, args.warmup, args.lr)
+            for g in opt.param_groups:
+                g["lr"] = lr * g["lr_mult"]
+            if state is not None:                                     # truncate the gradient, keep the memory
+                state = {k: (v.detach() if torch.is_tensor(v) else v) for k, v in state.items()}
+            losses, pose_l = [], []
+            for t in range(c0, min(Ltot, c0 + Lc)):
+                bt = {k: v[:, t] for k, v in b.items() if torch.is_tensor(v) and v.ndim >= 2 and v.shape[1] == Ltot}
+                g_t = torch.Generator().manual_seed(seq_seed)         # same rig / ISP / mirror for the sequence
+                x = prepare(bt, dev, train=True, aug=aug, gen=g_t, prep=prep)
+                if mirrored is None:
+                    mirrored = x["mirrored"]
+                Tt = torch.where(mirrored.view(-1, 1, 1), M @ T_true[:, t] @ M, T_true[:, t])
+                Tn = noisy(Tt, gen, args.noise) if t > 0 else None
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    out, state = model.step(x["images"], x["rig"], state, Tn, dt[:, t], x["pix_valid"])
+                Lm = map_loss(crop_gt(out["logits"]), crop_gt(out["cov_logit"]), x["frac"], x["seen"], cw,
+                              w_thin=args.w_thin)
+                if "thin" in Lm:
+                    agg["thin"] = agg.get("thin", 0.0) + float(Lm["thin"])
+                    agg["n_thin"] = agg.get("n_thin", 0) + 1
+                losses.append((0.5 + 0.5 * t / max(1, Ltot - 1)) * Lm["loss"])
+                if t > 0 and "dpose" in state:
+                    target = se2_params(Tt @ torch.linalg.inv(Tn))
+                    mu, ls = state["dpose"], state["dpose_logstd"]
+                    scale = torch.tensor([1.0, 1.0, 20.0], device=dev)  # 1 rad ~ 20 m in the loss
+                    pose_l.append((0.5 * ((target - mu) * scale / ls.exp()) ** 2 + ls).mean())
+                    agg["pose_err_m"] = agg.get("pose_err_m", 0.0) + float((target[:, :2] - mu[:, :2]).norm(dim=-1).mean())
+                    agg["noise_m"] = agg.get("noise_m", 0.0) + float(target[:, :2].norm(dim=-1).mean())
+                    agg["n_pose"] = agg.get("n_pose", 0) + 1
+            loss = torch.stack(losses).mean()
+            if pose_l:
+                loss = loss + args.w_pose * torch.stack(pose_l).mean()
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            ema.update(model, step)
+            step += 1
+            agg["loss"] = agg.get("loss", 0.0) + float(loss.detach())
+            agg["n"] = agg.get("n", 0) + 1
+            agg["n_native"] = agg.get("n_native", 0) + is_native
+            if step % 25 == 0:
+                dtm = time.time() - t_last
+                t_last = time.time()
+                rec = {"step": step, "lr": lr, "loss": agg["loss"] / agg["n"], "gnorm": float(gn), "it_s": 25 / dtm,
+                       "mem_GB": torch.cuda.max_memory_allocated() / 1e9, "seq_len": Ltot, "chunk": Lc}
+                if args.p_native > 0:
+                    rec["native"] = agg["n_native"] / agg["n"]
+                if agg.get("n_thin"):
+                    rec["thin"] = agg["thin"] / agg["n_thin"]
+                if agg.get("n_pose"):
+                    rec["pose_err_m"] = agg["pose_err_m"] / agg["n_pose"]
+                    rec["noise_m"] = agg["noise_m"] / agg["n_pose"]
+                run.log(rec)
+                run.progress(step, args.steps, loss=rec["loss"])
+                agg = {}
+            if step % args.ckpt_every == 0 or step == args.steps:
+                run.save({"model": model.state_dict(), "ema": ema.model.state_dict(), "opt": opt.state_dict(),
+                          "step": step, "cfg": asdict(cfg)}, "ckpt_last.pt")
+                run.save({"ema": ema.model.state_dict(), "step": step, "cfg": asdict(cfg)}, "ckpt_best.pt")
     run.progress(step, args.steps, status="done")
     run.log({"event": "done"})
 

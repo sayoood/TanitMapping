@@ -48,6 +48,11 @@ class _Clip:
             self._gt = JpkReader(GTPACK / f"{self.rec.sha12}.gtk")
         return self._gt
 
+    def rows(self) -> list[int]:
+        """GT rows this clip has an image for: the full 10 Hz grid, or the rows its pack keeps."""
+        self.img
+        return list(range(self.rec.T)) if self._row is None else sorted(self._row)
+
     def codes(self, t: int) -> np.ndarray:
         h, w = self.gt.header["shape"]
         return np.frombuffer(zlib.decompress(self.gt.raw(t)), np.uint8).reshape(h, w)
@@ -206,12 +211,13 @@ class MultiCamFrameDataset(Dataset):
 
 
 class SequenceDataset(Dataset):
-    """Windows of L frames with a frame step drawn from `steps` (10 Hz grid: step 1 = 0.1 s)."""
+    """Windows of L frames with a frame step drawn from `steps`, counted in the rows the pack holds (10 Hz grid:
+    step 1 = 0.1 s; source "b1080", every 4th row of a training clip: step 1 = 0.4 s)."""
 
     def __init__(self, split: str = "train", length: int = 6, steps=(1, 2, 3), recs=None, windows_per_clip: int = 20,
-                 deterministic: bool = False):
-        self.recs = recs if recs is not None else available(split)
-        self.clips = [_Clip(r) for r in self.recs]
+                 deterministic: bool = False, source: str = ""):
+        self.recs = recs if recs is not None else available(split, source=source)
+        self.clips = [_Clip(r, source=source) for r in self.recs]
         self.L, self.steps, self.wpc, self.det = length, steps, windows_per_clip, deterministic
 
     def __len__(self):
@@ -222,9 +228,11 @@ class SequenceDataset(Dataset):
         c = self.clips[ci]
         rng = random.Random(i) if self.det else random
         step = rng.choice(self.steps)
+        rows = c.rows()
         span = (self.L - 1) * step
-        t0 = rng.randrange(0, max(1, c.rec.T - span))
-        frames = [c.sample(min(c.rec.T - 1, t0 + k * step)) for k in range(self.L)]
+        j0 = rng.randrange(0, max(1, len(rows) - span))
+        t0 = rows[j0]
+        frames = [c.sample(rows[min(len(rows) - 1, j0 + k * step)]) for k in range(self.L)]
         out = {k: torch.stack([f[k] for f in frames]) for k in frames[0]}
         out["clip"] = ci
         out["t0"] = t0
