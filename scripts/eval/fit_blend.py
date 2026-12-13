@@ -30,7 +30,7 @@ from torch.utils.data import DataLoader
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tanitmap import paths  # noqa: E402
 from tanitmap.data.batch import prepare_eval_rig  # noqa: E402
-from tanitmap.data.datasets import FrameDataset, available, train_val_split  # noqa: E402
+from tanitmap.data.datasets import FrameDataset, available, pack_args, train_val_split  # noqa: E402
 from tanitmap.eval.metrics import upsample_to_fine  # noqa: E402
 from tanitmap.eval.runner import EVAL_ROOT, labels02, load_checkpoint, noisy_odometry  # noqa: E402
 from tanitmap.geometry.bev import NOT_SEEN, se2_from_se3  # noqa: E402
@@ -85,7 +85,7 @@ def measure(a):
     nll = np.zeros((2, len(TEMPS)))
     n_cells, t0 = 0, time.time()
     for ci, r in enumerate(recs):
-        ds = FrameDataset("train", recs=[r], random_t=False, frames=list(range(r.T)), source=source)
+        ds = FrameDataset("train", recs=[r], random_t=False, frames=list(range(r.T)), **pack_args(prep))
         frames = [t for _, t in ds.items]
         T_true = se2_from_se3(torch.stack([torch.from_numpy(ds.clips[0].pose(t)) for t in frames]).double())
         T_raw = noisy_odometry(T_true, 1.0, int(r.sha12[:6], 16)).to(dev)

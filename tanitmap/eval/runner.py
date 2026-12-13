@@ -32,7 +32,8 @@ from torch.utils.data import DataLoader
 from .. import paths
 from ..data import corpus
 from ..data.batch import prepare_eval_rig
-from ..data.datasets import FrameDataset, MultiCamFrameDataset, available, available_multicam, train_val_split
+from ..data.datasets import (FrameDataset, MultiCamFrameDataset, available, available_multicam, pack_args,
+                             train_val_split)
 from ..geometry.bev import N_CLASSES, NOT_SEEN, se2_from_se3, warp_bev, BevGrid
 from ..mapping.aggregator import AggConfig, WorldAggregator
 from ..models.blend import BlendConfig, BlendMapper
@@ -218,6 +219,9 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
     n_done = 0
     n_total = len(recs) * len(variants) * len(noise_levels)
     for vname, vspec in variants.items():
+        packs = pack_args(prep)               # {"drop_second": true}: a wide + tele model without its tele camera
+        if vspec and vspec.get("drop_second"):
+            packs["second"], vspec = "", {k: v for k, v in vspec.items() if k != "drop_second"} or None
         for noise in noise_levels:
             key = vname if len(noise_levels) == 1 else f"{vname}@noise{noise}"
             acc = {m: SegAccumulator(device=dev) for m in modes}
@@ -226,6 +230,10 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
             beh = {m: BehindScorer(dev) for m in modes if m in ("m2", "m3")}        # the road behind the car
             # a blend keeps two memories behind the car: one of its own maps, one of its recurrent half alone
             beh_rec = BehindScorer(dev) if isinstance(model, BlendMapper) and "m2" in beh else None
+            # ... and its two halves are scored on their own, each with its temperature in the blend
+            parts = ({"recurrent": model.blend.t_recurrent, "single": model.blend.t_single}
+                     if isinstance(model, BlendMapper) and "m2" in modes else {})
+            acc_part = {k: SegAccumulator(device=dev) for k in parts}
             beh_xy = BEHIND.centers(dev, torch.float32)
             tc = {m: TCAccumulator() for m in modes}
             tc_gt = TCAccumulator()
@@ -242,7 +250,7 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                         continue
                     gt_clip = ds.gt
                 else:
-                    ds = FrameDataset(rec.split, recs=[rec], random_t=False, frames=frames, source=source)
+                    ds = FrameDataset(rec.split, recs=[rec], random_t=False, frames=frames, **packs)
                     frames = [t for _, t in ds.items]
                     gt_clip = ds.clips[0]
                 dl = DataLoader(ds, batch_size=16 if not (vspec and vspec.get("real_cams")) else 4, shuffle=False,
@@ -258,6 +266,7 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                 gts, covs, poses, tus, code_list = [], [], [], [], []
                 state = None
                 clip_acc = {m: SegAccumulator(device=dev) for m in modes}
+                clip_part = {k: SegAccumulator(device=dev) for k in parts}
                 agg = WorldAggregator(device=dev) if "m3" in modes else None
                 geo_cache = {}                    # calibration is constant within a clip: rig-compile once
 
@@ -331,6 +340,10 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                             clip_acc["m2"].add(pf, codes[i:i + 1])
                             _add_imagination(acc_img["m2"], pf, codes[i:i + 1], cov[i:i + 1])
                             seq["m2"].append(pr.half())
+                            for k, temp in parts.items():
+                                pk = upsample_to_fine(torch.softmax(crop_gt(o2[f"logits_{k}"]).float() / temp, 1))
+                                acc_part[k].add(pk, codes[i:i + 1])
+                                clip_part[k].add(pk, codes[i:i + 1])
                             if beh_rec is not None:
                                 seq_rec.append(torch.softmax(crop_gt(o2["logits_recurrent"]).float(), 1).half())
                     gts.append((lab, seen))
@@ -407,6 +420,9 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                 for m in modes:
                     s = clip_acc[m].summary()
                     row[m] = {"mIoU": s["mIoU"], "iou": s["iou"]}
+                for k in parts:
+                    s = clip_part[k].summary()
+                    row[f"part_{k}"] = {"mIoU": s["mIoU"], "iou": s["iou"]}
                 per_clip.append(row)
                 n_done += 1
                 if progress:
@@ -422,6 +438,8 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                     s["behind"] = beh[m].summary()
                     if beh_rec is not None and m == "m2":
                         s["behind_recurrent"] = beh_rec.summary()
+                if m == "m2" and parts:
+                    s["parts"] = {k: a.summary() for k, a in acc_part.items()}
                 if m in pose:
                     s["ego_motion"] = pose[m].summary()
                 s["time_per_frame_ms"] = 1e3 * timing[m] / max(1, n_frames)

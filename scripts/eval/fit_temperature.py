@@ -24,7 +24,7 @@ from torch.utils.data import DataLoader
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tanitmap import paths  # noqa: E402
 from tanitmap.data.batch import prepare_eval_rig  # noqa: E402
-from tanitmap.data.datasets import FrameDataset, available, train_val_split  # noqa: E402
+from tanitmap.data.datasets import FrameDataset, available, pack_args, train_val_split  # noqa: E402
 from tanitmap.eval.runner import load_checkpoint  # noqa: E402
 from tanitmap.models.mapper import crop_gt  # noqa: E402
 
@@ -70,7 +70,7 @@ def main():
     _, va = train_val_split(available("train", source=source))
     data = {}
     for h, recs in {"fit": va[0::2], "test": va[1::2]}.items():
-        ds = FrameDataset("train", recs=recs, random_t=False, frames=list(range(0, 201, a.frame_stride)), source=source)
+        ds = FrameDataset("train", recs=recs, random_t=False, frames=list(range(0, 201, a.frame_stride)), **pack_args(prep))
         Ls, Ys = [], []
         with torch.no_grad():
             for b in DataLoader(ds, batch_size=4, shuffle=False, num_workers=2):

@@ -222,14 +222,17 @@ def bench(a):
                 res["m1_trt_fp16"] = {"error": repr(e)[:500]}
             try:                     # Mode 2: one recurrent step with a realistic (warmed-up) state
                 dm2 = DeployM2(tm, rig, (H_CROP, W)).to(dev).eval()
-                st = {k: v.float().contiguous() for k, v in state["s"].items() if k in ("S04", "S08", "E04", "E08")}
+                st = {k: v.float().contiguous() for k, v in state["s"].items() if k in dm2.state_names}
                 Tp = torch.tensor([[[1.0, -0.01, 1.0], [0.01, 1.0, 0.02], [0.0, 0.0, 1.0]]], device=dev)
                 dtt = torch.tensor([0.1], device=dev)
                 args2 = (imgs[0].contiguous(), st["S04"], st["S08"], st["E04"], st["E08"], Tp, dtt)
                 names = ["images", "S04", "S08", "E04", "E08", "T_prior", "dt"]
+                outs = ["logits", "S04n", "S08n", "E04n", "E08n", "T_used"]
+                if dm2.main is not None:                       # several cameras: the main camera's pose memory
+                    args2, names, outs = args2 + (st["P08"], st["PE08"]), names + ["P08", "PE08"], outs + ["P08n", "PE08n"]
                 onnx2 = d / f"m2_{n}cam.onnx"
                 eng2 = d / f"m2_{n}cam_fp16.engine"
-                export_onnx(dm2, args2, onnx2, names, ["logits", "S04n", "S08n", "E04n", "E08n", "T_used"])
+                export_onnx(dm2, args2, onnx2, names, outs)
                 PAUSER.refresh()
                 build_engine(onnx2, eng2, fp16=True)
                 r2 = TRTRunner(eng2)

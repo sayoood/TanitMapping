@@ -20,6 +20,8 @@ from ..geometry.virtual import crop_rows, mirror, render_virtual, roi_top, sampl
 #                     the 960x540 packs.  Read by the datasets only: prepare() recognises a native source by its
 #                     width and resamples it, so every scale above keeps its meaning (paths that load the 960 packs,
 #                     such as the multi-camera and Mode-2 data, need no change)
+#   second: "<camera>.<pack>"   a second recorded camera in every sample (datasets._Clip), e.g. the front tele camera;
+#                     read by the datasets, joined to the rig by prepare() when the batch carries it
 PREP_DEFAULT: dict = {}
 REF_W = 960                    # source width the input scales refer to (the 960x540 packs)
 
@@ -35,6 +37,8 @@ class AugConfig:
     p_mirror: float = 0.2
     scale_range: tuple = (0.6, 1.0)
     photometric: bool = True
+    p_second: float = 0.8           # share of the training batches that use the second camera, if the data has one
+    nv_max_second: int = 2          # at most this many virtual cameras beside it (memory)
 
 
 def r32(x: float) -> int:
@@ -86,6 +90,29 @@ def native_to_ref(img: torch.Tensor, rig: dict, in_scale: float):
     Hs = int(round(H * Ws / W))
     return (F.interpolate(img, size=(Hs, Ws), mode="bilinear", antialias=True, align_corners=False),
             scale_rig(rig, Ws / W))
+
+
+def second_view(batch: dict, device, mirrored: torch.Tensor, hw: tuple[int, int]):
+    """The second recorded camera at the size of the other views: (images (B, 1, 3, h, w), rig (B, 1), valid (B, 1, 1, h, w)).
+    Scaled to the width w, cut to h rows from the top of its ground band; missing rows and frames are invalid."""
+    h, w = hw
+    img = batch["img2"].to(device, non_blocking=True).float() / 255.0
+    rig = src_rig(batch, device, "cam2_")
+    if mirrored.any():
+        img_m, rig_m = mirror(img, rig)
+        img = torch.where(mirrored.view(-1, 1, 1, 1), img_m, img)
+        rig = {k: torch.where(mirrored.view(-1, *([1] * (v.ndim - 1))), rig_m[k], v) for k, v in rig.items()}
+    H, W = img.shape[-2:]
+    Hs = int(round(H * w / W))
+    img = F.interpolate(img, size=(Hs, w), mode="bilinear", antialias=w < W, align_corners=False)
+    rig = scale_rig(rig, w / W)
+    val = batch["has2"].to(device).float().view(-1, 1, 1, 1).expand(-1, 1, Hs, w)
+    if Hs < h:
+        img, val = F.pad(img, (0, 0, 0, h - Hs)), F.pad(val, (0, 0, 0, h - Hs))
+    top = roi_top(rig).clamp(max=float(max(Hs, h) - h)).round()
+    cut = [(img[b, :, int(top[b, 0]):int(top[b, 0]) + h], val[b, :, int(top[b, 0]):int(top[b, 0]) + h])
+           for b in range(img.shape[0])]
+    return torch.stack([a for a, _ in cut])[:, None], crop_rows(rig, top, h), torch.stack([v for _, v in cut])[:, None]
 
 
 def attach_ego(batch: dict, img: torch.Tensor) -> torch.Tensor:
@@ -158,11 +185,13 @@ def prepare(batch: dict, device, train: bool, aug: AugConfig = AugConfig(), gen:
             rig = {k: torch.where(m.view(B, *([1] * (v.ndim - 1))), rig_m[k], v) for k, v in rig.items()}
             codes = torch.where(m.view(B, 1, 1), codes.flip(-1), codes)
     pix_valid = None
+    use_second = "img2" in batch and not (train and float(torch.rand(1, generator=gen)) >= aug.p_second)
     use_virtual = train and not force_real and float(torch.rand(1, generator=gen)) < aug.p_virtual
     if use_virtual:
         if native:
             img, rig = native_to_ref(img, rig, in_scale)
         nv = int(torch.multinomial(torch.tensor(aug.nv_probs, dtype=torch.float), 1, generator=gen)) + 1
+        nv = min(nv, aug.nv_max_second) if use_second else nv
         W = aug.widths[int(torch.randint(len(aug.widths), (1,), generator=gen))]
         if in_scale != 1.0:
             W = r32(W * in_scale)
@@ -196,6 +225,13 @@ def prepare(batch: dict, device, train: bool, aug: AugConfig = AugConfig(), gen:
         else:
             images, rig = crop_real(img, rig)
     images, obs_valid = split_ego(images)
+    if use_second:
+        im2, rig2, val2 = second_view(batch, device, m, tuple(images.shape[-2:]))
+        if pix_valid is not None or not bool((val2 > 0.5).all()):
+            one = torch.ones_like(images[:, :, :1]) if pix_valid is None else pix_valid
+            pix_valid = torch.cat([one, val2], 1)
+        images = torch.cat([images, im2], 1)
+        rig = {k: torch.cat([rig[k], rig2[k].to(rig[k].dtype)], 1) for k in rig}
     if train and aug.photometric:
         images = photometric(images, gen)
     frac, seen = codes_to_targets(codes, 2)

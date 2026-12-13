@@ -138,7 +138,9 @@ def main():
 
     def batches(source: str, steps: tuple):
         ds = SequenceDataset("train", length=args.len * args.chunks, steps=steps, windows_per_clip=8, source=source,
-                             recs=train_val_split(available("train", source=source))[0])
+                             recs=train_val_split(available("train", source=source))[0],
+                             # a second camera (front tele) exists only for the rows of the native band packs
+                             second=(prep or {}).get("second", "") if source else "")
         dl = DataLoader(ds, batch_size=args.bs, shuffle=True, num_workers=args.workers, drop_last=True,
                         persistent_workers=True, prefetch_factor=2, collate_fn=None)
         run.log({"event": "data", "source": source or "960", "seqs": len(ds)})

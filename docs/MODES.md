@@ -63,6 +63,11 @@ Mode 2 keeps the lifted evidence of past frames in a memory and fuses each new f
    (a local correlation volume of plus or minus three cells) and regresses a small planar correction
    (dx, dy, dyaw) with its uncertainty; the memory is warped again with the corrected motion. It is trained
    with the true relative pose under injected odometry noise, and implicitly by the map loss.
+   With several cameras, the correction has its own 0.8 m memory that only the main camera feeds (the camera that
+   sees the most cells of the grid), and its motion moves the full memory. The corrector learned from forward views
+   only: there, the cells beside the car are empty in the current evidence. Side cameras fill them, and the corrector
+   would read that as motion. The extra memory costs one lifting and one GRU step at 0.8 m; with one camera nothing
+   changes.
 5. **Fuse.** A convolutional GRU per grid level merges the warped memory and the current evidence cell by cell.
    It also sees, per cell, the log of an evidence counter and the time step. The counter rides along with the
    memory: each frame it is warped, decays by a factor of 0.97 and grows by one, capped at 50. The GRU's update

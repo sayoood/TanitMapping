@@ -11,6 +11,12 @@ at 0.8 m), plus an evidence channel E (decayed frame count), all in the rig fram
   4. fuse              S_t = ConvGRU(S'', B_t, [log evidence, dt])         (gated update, identity at init)
   5. decode            the Mode-1 BEV network reads S_t instead of B_t
 
+Several cameras: the corrector learned from forward views only, where the cells beside the car are empty in the
+current evidence.  Side cameras fill them, and the corrector reads that as motion, the same way on every frame.  At
+inference the correction therefore comes from a second 0.8 m memory (P08, PE08) that only the main camera feeds, the
+camera that sees the most cells of the grid; its motion moves the full memory.  The image features are shared, so this
+costs one lifting and one GRU step at 0.8 m.  With one camera the two memories are the same and only S08 is kept.
+
 Initialised from Mode 1 (update gate open, candidate = current evidence), so Mode 2 starts at Mode-1 quality.
 The corrector is supervised with the true relative pose under injected odometry noise and, implicitly, by
 the map loss.
@@ -93,7 +99,20 @@ class ConvGRU(nn.Module):
         return (1 - z) * h + z * q
 
 
+def main_camera(geo8: dict) -> torch.Tensor:
+    """(B,) index of the camera that sees the most cells of the 0.8 m grid at ground level (the middle anchor)."""
+    v = geo8["valid"]                                                                # (B, N, K, P)
+    return v[:, :, v.shape[2] // 2].sum(-1).argmax(1)
+
+
+def take_camera(x: torch.Tensor, i: torch.Tensor) -> torch.Tensor:
+    """(B, N, ...) -> (B, 1, ...): camera i[b] of every sample b."""
+    return x[torch.arange(x.shape[0], device=x.device), i.to(x.device)][:, None]
+
+
 class TemporalMapper(nn.Module):
+    main_camera_pose: bool = True         # several cameras: correct the motion from the main camera's own memory
+
     def __init__(self, m1: Mapper):
         super().__init__()
         self.m1 = m1
@@ -110,10 +129,21 @@ class TemporalMapper(nn.Module):
                 "E04": torch.zeros(B, 1, GRID04.H, GRID04.W, device=device, dtype=dtype),
                 "E08": torch.zeros(B, 1, GRID08.H, GRID08.W, device=device, dtype=dtype)}
 
+    def _fuse08(self, S, E, b08, T, dtv):
+        """Move the 0.8 m memory S and its evidence E by T and fuse the current evidence b08 into it."""
+        one = torch.ones(b08.shape[0], 1, GRID08.H, GRID08.W, device=b08.device)
+        w = warp_bev(torch.cat([S.float(), E.float(), one], 1), T, GRID08)
+        Sp, Ep = w[:, :self.c8].to(b08.dtype), (w[:, self.c8:self.c8 + 1] * w[:, -1:]).to(b08.dtype)
+        S = self.refine08(self.gru08(Sp, b08, torch.cat([torch.log1p(Ep), dtv.expand_as(Ep)], 1)))
+        return S, torch.clamp(Ep * 0.97 + 1.0, max=50.0)
+
     def step(self, images, rig, state: dict | None, T_prior: torch.Tensor | None, dt: torch.Tensor,
              pix_valid=None, geo=None, correct: bool = True) -> tuple[dict, dict]:
         """One frame.  T_prior (B, 3, 3): SE(2) mapping previous-rig xy -> current-rig xy (from odometry)."""
-        b04, b08, b02 = self.m1.lift(images, rig, pix_valid, geo)       # b02: near 0.2 m level, current frame only
+        if geo is None:
+            geo = self.m1.geometry(rig, tuple(images.shape[-2:]))
+        p8, p4, v8, v4 = self.m1.features(images, pix_valid)
+        b04, b08, b02 = self.m1.lift_features(p8, p4, v8, v4, geo)      # b02: near 0.2 m level, current frame only
         B = b08.shape[0]
         dtp = b08.dtype
         info = {}
@@ -121,23 +151,32 @@ class TemporalMapper(nn.Module):
         if first:
             state = self.init_state(B, b08.device, dtp)
             T_prior = torch.eye(3, device=b08.device, dtype=torch.float32).expand(B, 3, 3)
+        # the memory the correction works on: the full one, or with several cameras the main camera's own.  A rig that
+        # starts with one camera already has it in S08; once a drive keeps its own P08, it is used to the end
+        own = (correct and self.main_camera_pose and not self.training
+               and (images.shape[1] > 1 or "P08" in state))
+        bp, Sp, Ep = b08, state["S08"], state["E08"]
+        if own:
+            i = main_camera(geo["g8"])
+            bp = self.m1.lift8(take_camera(p8, i), {k: take_camera(v, i) for k, v in geo["g8"].items()},
+                               None if v8 is None else take_camera(v8, i))
+            Sp, Ep = state.get("P08", Sp), state.get("PE08", Ep)
         T = T_prior.float()
-        one08 = torch.ones(B, 1, GRID08.H, GRID08.W, device=b08.device)
         if correct and not first:
-            Sw = warp_bev(torch.cat([state["S08"].float(), one08], 1), T, GRID08)
-            d, logstd = self.pose(Sw[:, :-1].to(dtp), b08, Sw[:, -1:].to(dtp), dt)
+            one08 = torch.ones(B, 1, GRID08.H, GRID08.W, device=b08.device)
+            Sw = warp_bev(torch.cat([Sp.float(), one08], 1), T, GRID08)
+            d, logstd = self.pose(Sw[:, :-1].to(dtp), bp, Sw[:, -1:].to(dtp), dt)
             T = se2(d[:, 0], d[:, 1], d[:, 2]) @ T
             info["dpose"], info["dpose_logstd"] = d, logstd
-        w08 = warp_bev(torch.cat([state["S08"].float(), state["E08"].float(), one08], 1), T, GRID08)
         one04 = torch.ones(B, 1, GRID04.H, GRID04.W, device=b04.device)
         w04 = warp_bev(torch.cat([state["S04"].float(), state["E04"].float(), one04], 1), T, GRID04)
-        S08p, E08p = w08[:, :self.c8].to(dtp), (w08[:, self.c8:self.c8 + 1] * w08[:, -1:]).to(dtp)
         S04p, E04p = w04[:, :self.c4].to(dtp), (w04[:, self.c4:self.c4 + 1] * w04[:, -1:]).to(dtp)
         dtv = dt.view(B, 1, 1, 1).to(dtp)
-        S08 = self.refine08(self.gru08(S08p, b08, torch.cat([torch.log1p(E08p), dtv.expand_as(E08p)], 1)))
+        S08, E08 = self._fuse08(state["S08"], state["E08"], b08, T, dtv)
+        if own:
+            info["P08"], info["PE08"] = self._fuse08(Sp, Ep, bp, T, dtv)
         S04 = self.gru04(S04p, b04, torch.cat([torch.log1p(E04p), dtv.expand_as(E04p)], 1))
         out = self.m1.run_bev(S04, S08, b02)
         info["T_used"] = T
-        new = {"S04": S04, "S08": S08, "E04": torch.clamp(E04p * 0.97 + 1.0, max=50.0),
-               "E08": torch.clamp(E08p * 0.97 + 1.0, max=50.0), **info}
+        new = {"S04": S04, "S08": S08, "E04": torch.clamp(E04p * 0.97 + 1.0, max=50.0), "E08": E08, **info}
         return out, new

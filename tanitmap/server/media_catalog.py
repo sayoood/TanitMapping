@@ -7,6 +7,10 @@ from __future__ import annotations
 import re
 
 CATEGORIES = [
+    {"id": "evidence", "title": "Evidence video: best current setup",
+     "desc": "One long video of complete evaluation clips, taken at even steps through the score ranking from the best to "
+             "the worst: the camera with our map painted on the road, the labels, our map with the road behind the car, "
+             "our road colour, and the scores."},
     {"id": "colour_zoom", "title": "Colour maps: zoom videos",
      "desc": "Close-up bird's-eye view of the road ahead (0.05 m per pixel, 48 m ahead by 20 m wide). Each video shows the "
              "camera, a per-frame error chart and three panels: the real map (the current frame projected on the ground), "
@@ -40,6 +44,7 @@ CLIPS = {
 }
 
 RUNS = {
+    "blend_v1": "combined map: memory model close to the car, single-frame model farther ahead",
     "color_v1": "first colour model (implausible results)",
     "color_v2": "road only, blurred markings",
     "color_v2_re": "color_v2 re-scored on the ego-road targets",
@@ -95,6 +100,12 @@ def describe(path: str) -> dict:
         f = stem.split("__")
         clip = f[0] if _CLIP.match(f[0]) else ""
         d["clip"] = clip
+        if f[0] == "evidence":
+            run = f[1] if len(f) > 1 else ""
+            d.update(category="evidence", run=run, layout="evidence", title=f"Evidence video ({run})",
+                     desc="Best current setup on complete evaluation clips, from the best-scored to the worst.",
+                     tags=[t for t in (run, "evidence") if t])
+            return d
         if len(f) >= 3 and f[1] == "color":
             rest = f[2:]
             zoom = rest[-1] == "zoom"

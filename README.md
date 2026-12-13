@@ -74,6 +74,7 @@ Evaluations are partly CPU-bound, so they run next to the trainings.
 - Then `scripts/pipeline_v2.sh`: Mode 2 retrained on `m1_v2` (`m2_v2`) next to the full evaluation of `m1_v2`, then the latency of `m2_v2`, its evaluations, paper.
 - Then, once `m2_v2` is trained, `scripts/pipeline_ablations.sh`: no map prior; rig-A-only training.
 - Then, once those are trained, `scripts/pipeline_ablations2.sh`: no Jacobian Footprint Encoding, `--no-jfe`; metric height hypotheses, `--anchors metric`.
+- `scripts/pipeline_tele.sh`: Mode 1 with the front wide and the front tele camera. The tele packs come from `scripts/data/fetch_upstream_cams.py --pack t1280`; training (`--second <camera>.<pack>`) adds the recorded tele view to most batches and leaves it out of the rest, so the model also runs on the wide camera alone. The evaluation scores both.
 
 Experiments and ablations stop at a common step of the main run's schedule and are compared with its snapshot there.
 Ablations change the first recipe (`m1_v1`), so each isolates one component.

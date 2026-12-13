@@ -21,7 +21,7 @@ from torch.utils.data import DataLoader
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tanitmap import paths  # noqa: E402
 from tanitmap.data.batch import AugConfig, prepare  # noqa: E402
-from tanitmap.data.datasets import FrameDataset, available, train_val_split  # noqa: E402
+from tanitmap.data.datasets import FrameDataset, available, pack_args, train_val_split  # noqa: E402
 from tanitmap.eval.metrics import SegAccumulator, upsample_to_fine  # noqa: E402
 from tanitmap.models.mapper import Mapper, MapperConfig, crop_gt  # noqa: E402
 from tanitmap.train.common import EMA, RunDir, cosine_lr  # noqa: E402
@@ -104,16 +104,33 @@ def main():
     ap.add_argument("--clip-frac", type=float, default=1.0,
                     help="< 1: train on this fixed share of the training clips (data-scaling test); the subset is "
                          "chosen by a hash of the clip id, independent of the seed and of the hold-out split")
+    ap.add_argument("--second", default="", help="second recorded camera in every sample, <camera>.<pack>, e.g. "
+                                                 "camera_front_tele_30fov.t1280 (scripts/data/fetch_upstream_cams.py)")
+    ap.add_argument("--p-second", type=float, default=0.8, help="share of the training batches that use it")
+    ap.add_argument("--elev8", default="", help="elevation hypotheses in degrees, odd count, 0 in the middle (default: the "
+                                                "model's -2,-1,0,1,2).  A tele camera needs finer steps: a degree is more pixels")
+    ap.add_argument("--elev4", default="", help="same for the 0.4 m grid (default -1,0,1)")
+    ap.add_argument("--ckpt-lift", action="store_true", help="recompute the lifting in the backward pass: less memory")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
     dev = "cuda"
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cudnn.benchmark = True
+    # no per-shape search for the fastest convolution: the shapes vary (widths, camera counts) and every new one would
+    # cost up to a minute on a shared GPU, for no measurable gain afterwards
+    torch.backends.cudnn.benchmark = False
     cfg = MapperConfig(backbone=args.backbone, anchors=args.anchors, jfe=not args.no_jfe,
                        freeze_stages=args.freeze_stages, near02=args.near02)
-    prep = {k: v for k, v in (("band", args.band), ("in_scale", args.in_scale), ("source", args.source))
+    cfg.ckpt_lift = args.ckpt_lift
+    for k in ("elev8", "elev4"):
+        if getattr(args, k):
+            v = tuple(float(a) for a in getattr(args, k).split(","))
+            if len(v) % 2 == 0 or v[len(v) // 2] != 0:
+                raise SystemExit(f"--{k}: odd count with 0 in the middle expected")
+            setattr(cfg, k, v)
+    prep = {k: v for k, v in (("band", args.band), ("in_scale", args.in_scale), ("source", args.source),
+                              ("second", args.second))
             if v not in ("", 1.0)}
     if prep:
         cfg.extra["prep"] = prep
@@ -121,7 +138,11 @@ def main():
     model = Mapper(cfg).to(dev)
     if args.init:
         sd = torch.load(args.init, map_location="cpu", weights_only=False)
-        model.load_state_dict(sd.get("ema", sd.get("model", sd)), strict=False)
+        rep = model.load_state_dict(sd.get("ema", sd.get("model", sd)), strict=False)
+        run.log({"init": args.init, "missing": rep.missing_keys, "unexpected": rep.unexpected_keys})
+        if cfg.jfe and not (sd.get("cfg") or {}).get("jfe", True):
+            model.zero_footprint_inputs()
+            run.log({"event": "footprint encoding starts from zero"})
     if args.init_bev:
         sd = torch.load(args.init_bev, map_location="cpu", weights_only=False)
         bev = {k[len("bev."):]: v for k, v in sd["ema"].items() if k.startswith("bev.")}
@@ -168,18 +189,18 @@ def main():
 
     def make_loader():
         recs = train_recs()
-        ds = FrameDataset("train", stride=2, recs=recs, source=args.source)
+        ds = FrameDataset("train", stride=2, recs=recs, **pack_args(prep))
         return recs, ds, DataLoader(ds, batch_size=args.bs, shuffle=True, num_workers=args.workers, pin_memory=True,
                                     drop_last=True, persistent_workers=False, prefetch_factor=4)
 
     recs, ds, dl = make_loader()
     # model selection on held-out TRAIN clips (both rigs); the eval split is only used for reporting
     _, vrecs = train_val_split(available("train", source=args.source))
-    vds = FrameDataset("train", recs=vrecs, random_t=False, frames=[30, 90, 150], source=args.source)
+    vds = FrameDataset("train", recs=vrecs, random_t=False, frames=[30, 90, 150], **pack_args(prep))
     vdl = DataLoader(vds, batch_size=8, shuffle=False, num_workers=4)
     run.log({"event": "start", "params_M": n_par / 1e6, "train_clips": len(recs), "train_items": len(ds),
              "val_frames": len(vds)})
-    aug = AugConfig(p_virtual=args.p_virtual, scale_range=tuple(float(v) for v in args.scale_range.split(",")),
+    aug = AugConfig(p_virtual=args.p_virtual, p_second=args.p_second, scale_range=tuple(float(v) for v in args.scale_range.split(",")),
                     widths=tuple(int(v) for v in args.virt_widths.split(",")))
     gen = torch.Generator().manual_seed(args.seed + step)
     model.train()

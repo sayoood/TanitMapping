@@ -78,6 +78,10 @@ class Mapper(nn.Module):
         if cfg.near02 > 0:
             self.lift2 = GeoLifter(cfg.c4, near_grid(cfg.near02), hyp4, cfg.heads4, stride=4, anchors=cfg.anchors,
                                    jfe=cfg.jfe)
+        if cfg.ckpt_lift:      # the backward pass recomputes the lifting in another thread, where torch.compile builds a
+            for m in (self.lift8, self.lift4, getattr(self, "lift2", None)):        # different graph: checkpointing fails
+                if m is not None:
+                    m.compiled = False
         self.bev = BEVNet(cfg.c4, cfg.c8, cfg.dims, cfg.depths, cfg.t_blocks, (GRID04.H, GRID04.W), 32, cfg.n_classes,
                           c02=cfg.c4 if cfg.near02 > 0 else 0)
         if cfg.color:
@@ -109,17 +113,23 @@ class Mapper(nn.Module):
             geo["g01"] = ortho_geometry(rig, (H, W))
         return geo
 
-    def lift(self, images, rig, pix_valid=None, geo=None):
-        """-> (b04 (B, c4, 256, 160), b08 (B, c8, 128, 80), b02 (B, c4, near rows, 320) or None)."""
-        H, W = images.shape[-2:]
+    def features(self, images, pix_valid=None):
+        """-> (p8, p4) image features and (v8, v4) pixel validity at their strides (None without pix_valid)."""
         p8, p4 = self.image_features(images)
-        if geo is None:
-            geo = self.geometry(rig, (H, W))
         v8 = v4 = None
         if pix_valid is not None:
             pv = pix_valid.flatten(0, 1).float()
             v8 = F.adaptive_avg_pool2d(pv, p8.shape[-2:]).view(*pix_valid.shape[:2], 1, *p8.shape[-2:])
             v4 = F.adaptive_avg_pool2d(pv, p4.shape[-2:]).view(*pix_valid.shape[:2], 1, *p4.shape[-2:])
+        return p8, p4, v8, v4
+
+    def lift(self, images, rig, pix_valid=None, geo=None):
+        """-> (b04 (B, c4, 256, 160), b08 (B, c8, 128, 80), b02 (B, c4, near rows, 320) or None)."""
+        if geo is None:
+            geo = self.geometry(rig, tuple(images.shape[-2:]))
+        return self.lift_features(*self.features(images, pix_valid), geo)
+
+    def lift_features(self, p8, p4, v8, v4, geo):
         b02 = None
         if self.training and self.cfg.ckpt_lift:
             b08 = checkpoint(self.lift8, p8, geo["g8"], v8, use_reentrant=False)
@@ -132,6 +142,14 @@ class Mapper(nn.Module):
             if hasattr(self, "lift2"):
                 b02 = self.lift2(p4, geo["g2"], v4)
         return b04, b08, b02
+
+    @torch.no_grad()
+    def zero_footprint_inputs(self):
+        """Start the Jacobian Footprint Encoding from a model trained without it: the weights of its inputs, which such
+        a model never used, are set to zero, so the output is unchanged at first and the encoding is learned."""
+        for lifter in [m for m in (self.lift8, self.lift4, getattr(self, "lift2", None)) if m is not None]:
+            lifter.geo[0].weight[:, 3:5] = 0                       # px/m along x and y in the descriptor
+            lifter.out.weight[:, lifter.c + 1] = 0                 # the densest view of the cell (coverage descriptor)
 
     def enable_compile(self):
         """torch.compile the fixed-shape BEV network (1.6x on Thor).  Stored outside the module tree so

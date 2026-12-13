@@ -92,6 +92,8 @@ class DeployM2(nn.Module):
     inputs : images (N, 3, H, W), S04 (1, c4, 256, 160), S08 (1, c8, 128, 80), E04 (1, 1, 256, 160),
              E08 (1, 1, 128, 80), T_prior (1, 3, 3) previous-rig -> current-rig odometry, dt (1,) seconds
     outputs: logits (1, 8, 500, 300), the new state (S04, S08, E04, E08) and T_used (1, 3, 3)
+    Several cameras: the motion correction has its own memory, fed by the main camera only (see models/temporal.py).
+    It is one more state pair, P08 and PE08 (shapes of S08 and E08): the last two inputs and the last two outputs.
     Same computation as TemporalMapper.step with correction on; the SE(2) inverse is written in closed form
     (ONNX has no matrix inverse).  The first frame of a drive uses a zero state and T_prior = I: with zero
     memory and zero evidence the warps and the correction cannot change the output, so it equals Mode 1."""
@@ -99,6 +101,7 @@ class DeployM2(nn.Module):
     def __init__(self, tm, rig: dict, img_hw: tuple[int, int]):
         super().__init__()
         from ..models.mapper import GRID04, GRID08
+        from ..models.temporal import main_camera, take_camera
 
         self.tm = tm.eval()
         m = tm.m1
@@ -106,6 +109,11 @@ class DeployM2(nn.Module):
         self.lift8 = FrozenLift(m.lift8, geo["g8"])
         self.lift4 = FrozenLift(m.lift4, geo["g4"])
         self.lift2 = FrozenLift(m.lift2, geo["g2"]) if "g2" in geo else None
+        self.main = None
+        if geo["g8"]["valid"].shape[1] > 1 and tm.main_camera_pose:
+            i = main_camera(geo["g8"])
+            self.main = int(i[0])
+            self.lift8_main = FrozenLift(m.lift8, {k: take_camera(v, i) for k, v in geo["g8"].items()})
         self.g04, self.g08 = GRID04, GRID08
         self.register_buffer("c04", GRID04.centers().view(1, -1, 2))
         self.register_buffer("c08", GRID08.centers().view(1, -1, 2))
@@ -116,28 +124,37 @@ class DeployM2(nn.Module):
         g = grid.xy_to_norm(p).view(x.shape[0], grid.H, grid.W, 2)
         return F.grid_sample(x, g, mode="bilinear", padding_mode="zeros", align_corners=False)
 
-    def forward(self, images, S04, S08, E04, E08, T_prior, dt):
+    @property
+    def state_names(self) -> list[str]:
+        return ["S04", "S08", "E04", "E08"] + ([] if self.main is None else ["P08", "PE08"])
+
+    def _fuse08(self, S, E, b, T, dtv):
+        c8 = self.tm.c8
+        w = self._warp(torch.cat([S, E, torch.ones_like(E)], 1), T, self.g08, self.c08)
+        Sp, Ep = w[:, :c8], w[:, c8:c8 + 1] * w[:, -1:]
+        S = self.tm.refine08(self.tm.gru08(Sp, b, torch.cat([torch.log1p(Ep), dtv.expand_as(Ep)], 1)))
+        return S, torch.clamp(Ep * 0.97 + 1.0, max=50.0)
+
+    def forward(self, images, S04, S08, E04, E08, T_prior, dt, P08=None, PE08=None):
         tm, m = self.tm, self.tm.m1
         f = m.backbone(images)
         p8, p4 = m.neck(f)
         b08 = self.lift8(p8)
         b04 = self.lift4(p4)
-        one08 = torch.ones_like(E08)
+        bp, Sp, Ep = (b08, S08, E08) if self.main is None else (self.lift8_main(p8[self.main:self.main + 1]), P08, PE08)
         one04 = torch.ones_like(E04)
-        Sw = self._warp(torch.cat([S08, one08], 1), T_prior, self.g08, self.c08)
-        d, _ = tm.pose(Sw[:, :-1], b08, Sw[:, -1:], dt)
+        Sw = self._warp(torch.cat([Sp, torch.ones_like(Ep)], 1), T_prior, self.g08, self.c08)
+        d, _ = tm.pose(Sw[:, :-1], bp, Sw[:, -1:], dt)
         T = torch.bmm(_se2(d), T_prior)
-        w08 = self._warp(torch.cat([S08, E08, one08], 1), T, self.g08, self.c08)
         w04 = self._warp(torch.cat([S04, E04, one04], 1), T, self.g04, self.c04)
-        c4, c8 = tm.c4, tm.c8
-        S08p, E08p = w08[:, :c8], w08[:, c8:c8 + 1] * w08[:, -1:]
+        c4 = tm.c4
         S04p, E04p = w04[:, :c4], w04[:, c4:c4 + 1] * w04[:, -1:]
         dtv = dt.view(-1, 1, 1, 1)
-        S08n = tm.refine08(tm.gru08(S08p, b08, torch.cat([torch.log1p(E08p), dtv.expand_as(E08p)], 1)))
+        S08n, E08n = self._fuse08(S08, E08, b08, T, dtv)
         S04n = tm.gru04(S04p, b04, torch.cat([torch.log1p(E04p), dtv.expand_as(E04p)], 1))
         out = m.bev(S04n, S08n, self.lift2(p4) if self.lift2 is not None else None)
-        return (crop_gt(out["logits"]), S04n, S08n, torch.clamp(E04p * 0.97 + 1.0, max=50.0),
-                torch.clamp(E08p * 0.97 + 1.0, max=50.0), T)
+        res = (crop_gt(out["logits"]), S04n, S08n, torch.clamp(E04p * 0.97 + 1.0, max=50.0), E08n, T)
+        return res if self.main is None else res + self._fuse08(P08, PE08, bp, T, dtv)
 
 
 def export_onnx(module: nn.Module, example: tuple, path: Path, input_names, output_names, opset: int = 20):

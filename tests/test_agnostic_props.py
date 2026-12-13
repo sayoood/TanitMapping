@@ -7,6 +7,8 @@
   P1b  non-interference:        f({A}) == f({A, Z})  when camera Z sees none of the map grid
   P1c  locality:                adding camera B changes only cells inside B's footprint (+ BEV receptive field)
   P2   determinism of rig compilation: deploy graph (frozen geometry) == training graph
+  P3   Mode 2: deploy step == TemporalMapper.step
+  P4   Mode 2 with several cameras: the motion correction equals that of the main camera alone, in any camera order
 
 Writes runs/eval/props/<name>.json.  Exits non-zero if a property fails.
 """
@@ -56,10 +58,13 @@ def main():
     torch.backends.cudnn.deterministic = True
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    m = Mapper(MapperConfig(pretrained=not a.ckpt))
-    m2_state = None
-    if a.ckpt:
+    cfg, m2_state = MapperConfig(), None
+    if a.ckpt:                                              # the checkpoint's own architecture
         sd = torch.load(paths.ROOT / a.ckpt, map_location="cpu", weights_only=False)
+        cfg = MapperConfig(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in sd["cfg"].items()})
+        cfg.pretrained = False
+    m = Mapper(cfg)
+    if a.ckpt:
         w = sd.get("ema", sd.get("model"))
         if any(k.startswith("m1.") for k in w):
             m2_state = w
@@ -137,6 +142,35 @@ def main():
     res["P3_m2_deploy_vs_step_max_abs_logit_diff"] = d
     res["P3_m2_T_used_diff"] = float((s_ref["T_used"] - o_dep[5]).abs().max())
     ok &= d < 1e-3
+
+    # P4 several cameras: the motion correction is that of the main camera alone, whatever the order of the cameras, and
+    # the deploy step (with the main camera's memory as extra state) still equals TemporalMapper.step
+    def drive(idx, n=4):
+        s, Ts = None, []
+        with torch.no_grad():
+            for t in range(n):
+                im = imgs[:, idx].roll(3 * t, -1)                                      # a view that changes
+                o, s = tm.step(im, sub(rig, idx), s, None if s is None else Tp, dtt if t else dtt * 0, None)
+                Ts.append(s["T_used"])
+        return o, s, torch.stack(Ts)
+
+    _, s1, Ta = drive([0])
+    _, s3, Tb = drive([0, 1, 2])
+    _, _, Tc = drive([2, 0, 1])
+    res["P4_one_camera_keeps_one_memory"] = "P08" not in s1 and "P08" in s3
+    res["P4_T_3cam_vs_main_alone"] = float((Ta - Tb).abs().max())
+    res["P4_T_camera_order"] = float((Tb - Tc).abs().max())
+    with torch.no_grad():
+        idx = [2, 0, 1]
+        st3 = {k: s3[k] for k in ("S04", "S08", "E04", "E08", "P08", "PE08")}
+        o_ref, s_ref = tm.step(imgs[:, idx], sub(rig, idx), dict(st3), Tp, dtt, None)
+        o_dep = DeployM2(tm, sub(rig, idx), (H, W)).cuda().eval()(
+            imgs[0, idx], st3["S04"], st3["S08"], st3["E04"], st3["E08"], Tp, dtt, st3["P08"], st3["PE08"])
+    d = float((crop_gt(o_ref["logits"]).float() - o_dep[0].float()).abs().max())
+    res["P4_deploy_vs_step_max_abs_logit_diff"] = d
+    res["P4_deploy_pose_memory_diff"] = float((s_ref["P08"] - o_dep[6]).abs().max())
+    ok &= (res["P4_one_camera_keeps_one_memory"] and max(res["P4_T_3cam_vs_main_alone"], res["P4_T_camera_order"]) < 1e-3
+           and d < 1e-3 and res["P4_deploy_pose_memory_diff"] < 1e-3)
 
     # per-cell view counts (cameras seeing a 0.4 m cell at any anchor) for real 1/3/7-camera rigs (Corollary 1)
     sets = {1: [corpus.FRONT], 3: [corpus.FRONT, "camera_cross_left_120fov", "camera_cross_right_120fov"],

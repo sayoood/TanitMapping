@@ -22,12 +22,24 @@ def pack_rows(path) -> list[int] | None:
     return JpkReader(path).header.get("gt_t")
 
 
+def pack_args(prep: dict | None) -> dict:
+    """The frame sources a model was trained on (its data preparation) as dataset arguments."""
+    return {k: (prep or {}).get(k) or "" for k in ("source", "second")}
+
+
 class _Clip:
     """One clip: frames of one camera and the GT.  source "" = the 960x540 packs; "b1080" = the native-resolution
-    ground band (1920 px wide, rows from its crop_top down; training clips keep every 4th GT row)."""
+    ground band (1920 px wide, rows from its crop_top down; training clips keep every 4th GT row).
+    second "<camera>.<pack>" (e.g. camera_front_tele_30fov.t1280): every sample also carries that camera, img2 and
+    cam2_*, and has2 = 1.  A frame without it (no pack, row not kept, more than MAX_DT2_US off in time) gets a black
+    image and has2 = 0; batch.prepare then marks all its pixels invalid, which is the same as not having the camera."""
 
-    def __init__(self, rec: corpus.ClipRecord, camera: str = corpus.FRONT, source: str = ""):
+    MAX_DT2_US = 20_000
+
+    def __init__(self, rec: corpus.ClipRecord, camera: str = corpus.FRONT, source: str = "", second: str = ""):
         self.rec = rec
+        self.second = second
+        self._img2 = None
         self.camera = camera
         self.source = source
         self._img = None
@@ -67,11 +79,34 @@ class _Clip:
         if h.get("crop_top"):                     # band pack: the rows above crop_top are not stored
             cam["pp"] = cam["pp"] - np.array([0.0, h["crop_top"] * h["scale"]])
             cam["size"] = np.array([cam["size"][0], float(h["height"])])
-        return {"img": torch.from_numpy(img).permute(2, 0, 1).contiguous(),
+        return {"img": torch.from_numpy(img).permute(2, 0, 1).contiguous(), **(self.sample2(t) if self.second else {}),
                 "codes": torch.from_numpy(self.codes(t).copy()),
                 "pose": torch.from_numpy(self.pose(t)),
                 "t_us": torch.tensor(int(self.gt.header["t_img_us"][t])),
                 **{f"cam_{k}": torch.as_tensor(v) for k, v in cam.items()}}
+
+
+    SECOND_SHAPE = {"t1280": (448, 1280, 1280 / 1920)}        # rows, columns, scale of a pack
+
+    def sample2(self, t: int) -> dict:
+        camera, pack = self.second.rsplit(".", 1)
+        H, W, scale = self.SECOND_SHAPE[pack]
+        if self._img2 is None and (f := self.rec.frames_path(camera, pack)).exists():
+            r = JpkReader(f)
+            h = r.header
+            assert (h["height"], h["width"]) == (H, W), f
+            self._img2 = r, {g: j for j, (g, dt) in enumerate(zip(h["gt_t"], h["dt_to_gt_us"]))
+                             if abs(dt) <= self.MAX_DT2_US}
+        cam = calib.cam_arrays(self.rec.clip_id, camera, scale)
+        img, has = np.zeros((H, W, 3), np.uint8), False
+        if self._img2 is not None:
+            r, row = self._img2
+            cam["pp"] = cam["pp"] - np.array([0.0, r.header["crop_top"] * scale])
+            if t in row:
+                img, has = r.decode(row[t]), True
+        cam["size"] = np.array([float(W), float(H)])
+        return {"img2": torch.from_numpy(img).permute(2, 0, 1).contiguous(), "has2": torch.tensor(has),
+                **{f"cam2_{k}": torch.as_tensor(v) for k, v in cam.items()}}
 
 
 def available(split: str, camera: str = corpus.FRONT, source: str = "") -> list[corpus.ClipRecord]:
@@ -83,11 +118,11 @@ class FrameDataset(Dataset):
     """Random frames.  train: each index draws a random frame of its clip slot (stride = expected spacing)."""
 
     def __init__(self, split: str = "train", stride: int = 2, recs=None, random_t: bool = True,
-                 frames: list[int] | None = None, source: str = ""):
-        """source "b1080": native-resolution band packs; a clip contributes the GT rows its pack holds (all of
+                 frames: list[int] | None = None, source: str = "", second: str = ""):
+        """second: see _Clip.  source "b1080": native-resolution band packs; a clip contributes the GT rows its pack holds (all of
         them, or those in `frames`), without the random offset (its rows are already spread over the clip)."""
         self.recs = recs if recs is not None else available(split, source=source)
-        self.clips = [_Clip(r, source=source) for r in self.recs]
+        self.clips = [_Clip(r, source=source, second=second) for r in self.recs]
         self.stride, self.random_t, self.source = stride, random_t and not source, source
         self.items = []
         for ci, r in enumerate(self.recs):
@@ -215,9 +250,9 @@ class SequenceDataset(Dataset):
     step 1 = 0.1 s; source "b1080", every 4th row of a training clip: step 1 = 0.4 s)."""
 
     def __init__(self, split: str = "train", length: int = 6, steps=(1, 2, 3), recs=None, windows_per_clip: int = 20,
-                 deterministic: bool = False, source: str = ""):
+                 deterministic: bool = False, source: str = "", second: str = ""):
         self.recs = recs if recs is not None else available(split, source=source)
-        self.clips = [_Clip(r, source=source) for r in self.recs]
+        self.clips = [_Clip(r, source=source, second=second) for r in self.recs]
         self.L, self.steps, self.wpc, self.det = length, steps, windows_per_clip, deterministic
 
     def __len__(self):
