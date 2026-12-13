@@ -4,6 +4,7 @@ Solutions
   m1:<ckpt>   per-frame mapper
   m2:<ckpt>   temporal mapper (recurrent memory, learned ego-motion correction)
   m3:<ckpt>   Mode-1 checkpoint + algorithmic world aggregation (registration + log-linear pooling)
+  A blend checkpoint (tanitmap/models/blend.py: Mode 1 far ahead, Mode 2 near the car) is run and reported as m2.
 A run evaluates every mode the suite lists that the checkpoint supports (an m1 checkpoint yields m1 and m3).
 
 Metric families
@@ -34,6 +35,7 @@ from ..data.batch import prepare_eval_rig
 from ..data.datasets import FrameDataset, MultiCamFrameDataset, available, available_multicam, train_val_split
 from ..geometry.bev import N_CLASSES, NOT_SEEN, se2_from_se3, warp_bev, BevGrid
 from ..mapping.aggregator import AggConfig, WorldAggregator
+from ..models.blend import BlendConfig, BlendMapper
 from ..models.mapper import GT_COLS02, GT_ROWS02, Mapper, MapperConfig, crop_gt
 from ..models.temporal import TemporalMapper, se2
 from .behind import BEHIND, BehindScorer, behind_codes, load_worldmap
@@ -56,6 +58,11 @@ def load_checkpoint(path: str, dev="cuda"):
     sd = torch.load(path, map_location="cpu", weights_only=False)
     cfg = MapperConfig(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in sd["cfg"].items()})
     cfg.pretrained = False
+    if "blend" in sd:
+        single, recurrent = Mapper(cfg), TemporalMapper(Mapper(cfg))
+        single.load_state_dict(sd["far_ema"])
+        recurrent.load_state_dict(sd["near_ema"])
+        return BlendMapper(single, recurrent, BlendConfig(**sd["blend"])).to(dev).eval(), "m2"
     m1 = Mapper(cfg)
     w = sd.get("ema", sd.get("model"))
     is_m2 = any(k.startswith("m1.") for k in w)
@@ -217,6 +224,8 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
             acc_img = {m: SegAccumulator(device=dev) for m in modes}                 # imagination cells only
             thin = {m: ThinF1Accumulator(device=dev) for m in modes}                 # thin classes, tolerance F1
             beh = {m: BehindScorer(dev) for m in modes if m in ("m2", "m3")}        # the road behind the car
+            # a blend keeps two memories behind the car: one of its own maps, one of its recurrent half alone
+            beh_rec = BehindScorer(dev) if isinstance(model, BlendMapper) and "m2" in beh else None
             beh_xy = BEHIND.centers(dev, torch.float32)
             tc = {m: TCAccumulator() for m in modes}
             tc_gt = TCAccumulator()
@@ -245,6 +254,7 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                 T_cor2 = [T_raw_clip[0]]
                 j_m2 = 0
                 seq = {m: [] for m in modes}
+                seq_rec = []
                 gts, covs, poses, tus, code_list = [], [], [], [], []
                 state = None
                 clip_acc = {m: SegAccumulator(device=dev) for m in modes}
@@ -321,6 +331,8 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                             clip_acc["m2"].add(pf, codes[i:i + 1])
                             _add_imagination(acc_img["m2"], pf, codes[i:i + 1], cov[i:i + 1])
                             seq["m2"].append(pr.half())
+                            if beh_rec is not None:
+                                seq_rec.append(torch.softmax(crop_gt(o2["logits_recurrent"]).float(), 1).half())
                     gts.append((lab, seen))
                     covs.append(cov)
                 P_all = torch.cat(poses).to(dev)
@@ -333,11 +345,14 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                         float((T_raw[:, :2, 2] - T_true[:, :2, 2]).norm(dim=-1).pow(2).mean().sqrt()),
                         float((Tc2[:, :2, 2] - T_true[:, :2, 2]).norm(dim=-1).pow(2).mean().sqrt()))
                     if wm is not None:          # Mode 2 behind the car: its outputs kept in a trail canvas
-                        trail = WorldAggregator(device=dev, cfg=AggConfig(register=False, out_tau=0.0))
-                        for t in range(len(seq["m2"])):
-                            trail.update(seq["m2"][t][0].float(), Tc2[t])
-                            pb, Wb = trail.readout_xy(Tc2[t], beh_xy)
-                            beh["m2"].add(pb, Wb, behind_codes(wm, T_true[t]))
+                        for maps, scorer in ((seq["m2"], beh["m2"]), (seq_rec, beh_rec)):
+                            if scorer is None:
+                                continue
+                            trail = WorldAggregator(device=dev, cfg=AggConfig(register=False, out_tau=0.0))
+                            for t in range(len(maps)):
+                                trail.update(maps[t][0].float(), Tc2[t])
+                                pb, Wb = trail.readout_xy(Tc2[t], beh_xy)
+                                scorer.add(pb, Wb, behind_codes(wm, T_true[t]))
                 # ---- Mode 3 over the clip (sequential), with the same noisy odometry
                 if "m3" in modes:
                     probs = torch.cat(seq.pop("_m1prob"))
@@ -405,6 +420,8 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
                 s["thin_f1"] = thin[m].summary()
                 if m in beh and beh[m].seg.frames:
                     s["behind"] = beh[m].summary()
+                    if beh_rec is not None and m == "m2":
+                        s["behind_recurrent"] = beh_rec.summary()
                 if m in pose:
                     s["ego_motion"] = pose[m].summary()
                 s["time_per_frame_ms"] = 1e3 * timing[m] / max(1, n_frames)

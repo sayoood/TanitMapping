@@ -32,7 +32,7 @@ change it. `tests/test_agnostic_props.py` checks these properties numerically, a
 tanitmap/            library: data, geometry, models, mapping (Mode 3), training, eval, deploy (TensorRT), server
 scripts/data/        dataset packing (frames, labels, surround cameras)
 scripts/train/       train_prior.py (Stage 0), train_m1.py (Stage 1), train_m2.py (Stage 2), profilers
-scripts/eval/        run_eval.py (suites), bench_latency.py (eager / TensorRT, 1/3/7 cameras)
+scripts/eval/        run_eval.py (suites), fit_blend.py (combined map: Mode 2 near, Mode 1 far), bench_latency.py (eager / TensorRT, 1/3/7 cameras)
 scripts/viz/         calibration checks, overlay videos (map classes, road colour), explainer motion graphics
 scripts/paper/       make_results.py: results tables for the paper (generated, git-ignored)
 tests/               structural property tests

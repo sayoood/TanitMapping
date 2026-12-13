@@ -18,6 +18,7 @@ per metre), never as a camera identity.
 | Stage 0: map prior | ground-truth maps only (no images) | none | weights that know what roads look like from above |
 | Mode 1 | the current frame of every camera | none | map of the current frame |
 | Mode 2 | the current frame + odometry | learned BEV memory | map that improves as the car drives |
+| Combined map | the current frame + odometry | Mode 2's memory | Mode 2 right in front of the car, mostly Mode 1 farther ahead |
 | Mode 3 | Mode-1 maps + odometry | world-frame map (no learning) | a map in world coordinates, built causally |
 | Colour map | the current frame + the semantic map | none | road colour per 0.1 m cell |
 
@@ -84,6 +85,21 @@ is read back from it. With a front camera nothing new is observed behind the car
 only carry Mode 2's last estimate, which is exactly what the trail holds. Extending the learned grid itself
 behind the car pays off only with rear cameras, which add evidence there. The trail is scored against the clip's
 world-frame label map, sampled at the true pose in the current rig frame (`tanitmap/eval/behind.py`).
+
+## Combined map: Mode 2 near the car, Mode 1 farther ahead
+
+Just in front of the car the camera sees the ground badly or not at all, but earlier frames saw it well: a memory
+helps. Farther ahead the current frame is the best view there is, and the memory only adds older, coarser views. The
+combined map (`tanitmap/models/blend.py`) therefore runs a Mode-1 and a Mode-2 checkpoint on the same frame and mixes
+their class probabilities with a weight that depends only on the distance ahead.
+
+- Each model first gets its own temperature, so that the two confidences are comparable.
+- The weights, the switch distance and the temperatures are chosen on held-out training clips, never on the
+  evaluation clips (`scripts/eval/fit_blend.py`).
+- Mode 2's memory and motion correction never see the mix, so they behave exactly as in Mode 2.
+- The trail behind the car is fed with the mixed maps, like any other Mode-2 output. The evaluator also scores a trail
+  fed by Mode 2 alone (`behind_recurrent`), so that the two can be compared.
+- It needs no training, but costs both models per frame.
 
 ## Mode 3: world-frame aggregation
 
