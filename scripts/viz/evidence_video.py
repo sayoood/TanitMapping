@@ -204,10 +204,13 @@ def pixel_ground(sha12: str, hw: tuple[int, int]) -> tuple[torch.Tensor, torch.T
 
 
 @torch.no_grad()
-def run_maps(model, rec, noise: float, n_max: int, dev="cuda") -> dict:
-    """The core suite's loop over one clip (tanitmap/eval/runner.py), keeping what the video shows."""
+def run_maps(model, rec, noise: float, n_max: int, dev="cuda", second: bool = True, grounds: dict | None = None) -> dict:
+    """The core suite's loop over one clip (tanitmap/eval/runner.py), keeping what the video shows.  second=False leaves
+    a model's second camera out (the suite's "drop_second").  grounds: name -> (sampling grid, mask) of every camera
+    image the map is painted into (default: "cam", the wide front camera)."""
     prep = (model.m1.cfg.extra or {}).get("prep")
-    ds = FrameDataset(rec.split, recs=[rec], random_t=False, frames=list(range(rec.T)), **pack_args(prep))
+    packs = {**pack_args(prep), **({} if second else {"second": ""})}
+    ds = FrameDataset(rec.split, recs=[rec], random_t=False, frames=list(range(rec.T)), **packs)
     frames = [t for _, t in ds.items][:n_max or None]
     ds.items = ds.items[:len(frames)]
     clip = ds.clips[0]
@@ -215,15 +218,19 @@ def run_maps(model, rec, noise: float, n_max: int, dev="cuda") -> dict:
     T_raw = noisy_odometry(T_true.cpu(), noise, int(rec.sha12[:6], 16)).to(dev)
     wm, xy = load_worldmap(rec.clip_id, dev), BEHIND.centers(dev, torch.float32)
     trail = WorldAggregator(device=dev, cfg=AggConfig(register=False, out_tau=0.0))
-    J = D.jpk(rec.sha12)
-    ground, on_map = pixel_ground(rec.sha12, (J.header["height"], J.header["width"]))
+    if grounds is None:
+        J = D.jpk(rec.sha12)
+        grounds = {"cam": pixel_ground(rec.sha12, (J.header["height"], J.header["width"]))}
     acc = SegAccumulator(device=dev)
-    out = {"frames": frames, "map": [], "map02": [], "gt": [], "back": [], "back_gt": [], "cam": [], "score": []}
+    out = {"frames": frames, "map": [], "map02": [], "gt": [], "back": [], "back_gt": [], "score": [], "has2": [],
+           **{k: [] for k in grounds}}
     state, geo, Tc, t_us = None, None, T_raw[0], 0.0
     for b in DataLoader(ds, batch_size=8, num_workers=3):
         x = prepare_eval_rig(b, dev, None, prep)
+        out["has2"] += b["has2"].tolist() if "has2" in b else [False] * len(b["t"])
         if geo is None:
-            geo = model.m1.geometry({k: v[:1] for k, v in x["rig"].items()}, tuple(x["images"].shape[-2:]))
+            with torch.autocast("cuda", dtype=torch.bfloat16):                  # the precision of the core suite's Mode 2
+                geo = model.m1.geometry({k: v[:1] for k, v in x["rig"].items()}, tuple(x["images"].shape[-2:]))
         for i in range(x["images"].shape[0]):
             t = int(b["t"][i])
             j = frames.index(t)
@@ -248,13 +255,15 @@ def run_maps(model, rec, noise: float, n_max: int, dev="cuda") -> dict:
             pb, wb = trail.readout_xy(Tc, xy)
             back = F.interpolate(pb[None].float(), scale_factor=2, mode="bilinear", align_corners=False)[0].argmax(0)
             back[F.interpolate(wb[None].float(), scale_factor=2, mode="nearest")[0, 0] <= 0.05] = NOT_SEEN
-            cam = F.grid_sample(pr, ground, mode="bilinear", padding_mode="border", align_corners=False)[0].argmax(0)
-            cam[~on_map] = NOT_SEEN
-            for k, v in (("map", pf[0].argmax(0)), ("map02", pr[0].argmax(0)), ("gt", codes[0]), ("back", back), ("cam", cam),
+            for k, (ground, on_map) in grounds.items():
+                cam = F.grid_sample(pr, ground, mode="bilinear", padding_mode="border", align_corners=False)[0].argmax(0)
+                cam[~on_map] = NOT_SEEN
+                out[k].append(cam.byte().cpu().numpy())
+            for k, v in (("map", pf[0].argmax(0)), ("map02", pr[0].argmax(0)), ("gt", codes[0]), ("back", back),
                          ("back_gt", behind_codes(wm, T_true[t]) if wm is not None else torch.full_like(back, NOT_SEEN))):
                 out[k].append(v.byte().cpu().numpy())
             out["score"].append(one.summary()["mIoU"])
-    s = acc.summary()
+    s = out["sum"] = acc.summary()
     out["iou"], out["mIoU"] = s["iou"], s["mIoU"]
     return out
 
