@@ -7,10 +7,9 @@ from __future__ import annotations
 import re
 
 CATEGORIES = [
-    {"id": "evidence", "title": "Evidence video: best current setup",
-     "desc": "One long video of complete evaluation clips, taken at even steps through the score ranking from the best to "
-             "the worst: the camera with our map painted on the road, the labels, our map with the road behind the car, "
-             "our road colour, and the scores."},
+    {"id": "evidence", "title": "Evidence videos",
+     "desc": "Long videos of complete evaluation clips, taken at even steps through a score ranking from the best to the "
+             "worst: the camera with our map painted on the road, the labels and our map seen from above, and the scores."},
     {"id": "colour_zoom", "title": "Colour maps: zoom videos",
      "desc": "Close-up bird's-eye view of the road ahead (0.05 m per pixel, 48 m ahead by 20 m wide). Each video shows the "
              "camera, a per-frame error chart and three panels: the real map (the current frame projected on the ground), "
@@ -45,12 +44,19 @@ CLIPS = {
 
 RUNS = {
     "blend_v1": "combined map: memory model close to the car, single-frame model farther ahead",
+    "m1_v3_tele": "single-frame model with a wide and a tele front camera",
     "color_v1": "first colour model (implausible results)",
     "color_v2": "road only, blurred markings",
     "color_v2_re": "color_v2 re-scored on the ego-road targets",
     "color_v3": "sharper near markings",
     "color_v4": "night-glare-free targets, asphalt-lit relight, marking copy, trained with synthetic occluders",
     "color_v5": "colour v4 trained on with the obstacle-track boxes masked out of what it observes (coming)",
+}
+
+EVIDENCE = {
+    "blend_v1": "Combined map from the wide camera, with the road behind the car and our road colour.",
+    "m1_v3_tele": "Wide + tele: our map painted into both cameras, next to the map of the same model without its tele "
+                  "camera. The same clips as the blend_v1 video.",
 }
 
 RULES = {
@@ -103,7 +109,7 @@ def describe(path: str) -> dict:
         if f[0] == "evidence":
             run = f[1] if len(f) > 1 else ""
             d.update(category="evidence", run=run, layout="evidence", title=f"Evidence video ({run})",
-                     desc="Best current setup on complete evaluation clips, from the best-scored to the worst.",
+                     desc=EVIDENCE.get(run, "Complete evaluation clips, from the best-scored to the worst."),
                      tags=[t for t in (run, "evidence") if t])
             return d
         if len(f) >= 3 and f[1] == "color":

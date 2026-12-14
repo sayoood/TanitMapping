@@ -87,6 +87,8 @@ def main():
                     help="weight of the thin-class tolerance soft-F1 loss (tanitmap/train/losses.py; m2_v2: 0.5)")
     ap.add_argument("--init-m2", default="", help="start from this Mode-2 checkpoint (its EMA weights); --init still "
                                                   "gives the configuration")
+    ap.add_argument("--init-memory", default="", help="take only the memory (fusion and motion correction, everything "
+                    "outside the Mode-1 network) from this Mode-2 checkpoint; the Mode-1 part comes from --init")
     ap.add_argument("--p-native", type=float, default=0.0,
                     help="share of the batches drawn from the native-resolution band packs (b1080), whose training "
                          "clips keep every 4th row: windows at 0.4 s instead of 0.1-0.3 s.  The checkpoint then "
@@ -117,6 +119,13 @@ def main():
     if args.init_m2:                                # continue a Mode-2 model (e.g. longer training, new loss)
         s2 = torch.load(args.init_m2, map_location="cpu", weights_only=False)
         model.load_state_dict(s2.get("ema", s2.get("model")))
+    if args.init_memory:                            # a newer Mode-1 network with the memory of an earlier Mode-2 model
+        s2 = torch.load(args.init_memory, map_location="cpu", weights_only=False)
+        mem = {k: v for k, v in s2.get("ema", s2.get("model")).items() if not k.startswith("m1.")}
+        own = {k for k in model.state_dict() if not k.startswith("m1.")}
+        if set(mem) != own:
+            raise ValueError(f"--init-memory: the memory parts differ: {sorted(set(mem) ^ own)[:8]}")
+        model.load_state_dict(mem, strict=False)
     run = RunDir(args.run, "train_m2", {"args": vars(args), "model": asdict(cfg)})
     named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     groups = []
