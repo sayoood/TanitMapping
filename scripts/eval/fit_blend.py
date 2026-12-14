@@ -95,7 +95,8 @@ def measure(a):
             x = prepare_eval_rig(b, dev, None, prep)
             hw = tuple(x["images"].shape[-2:])
             if not geo:
-                geo = single.geometry({k: v[:1] for k, v in x["rig"].items()}, hw)
+                with torch.autocast("cuda", dtype=torch.bfloat16):              # the precision of the core suite's Mode 2
+                    geo = rec.m1.geometry({k: v[:1] for k, v in x["rig"].items()}, hw)
             for i in range(x["images"].shape[0]):
                 im, rig = x["images"][i:i + 1], {k: v[i:i + 1] for k, v in x["rig"].items()}
                 pv = x["pix_valid"][i:i + 1] if x["pix_valid"] is not None else None

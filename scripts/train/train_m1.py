@@ -134,6 +134,7 @@ def main():
             if v not in ("", 1.0)}
     if prep:
         cfg.extra["prep"] = prep
+    cfg.extra["exact_geometry"] = True                              # Mapper.coords
     run = RunDir(args.run, "train_m1", {"args": vars(args), "model": asdict(cfg)})
     model = Mapper(cfg).to(dev)
     if args.init:

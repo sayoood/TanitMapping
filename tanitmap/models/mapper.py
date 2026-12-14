@@ -9,6 +9,7 @@ images (B, N, 3, H, W) + rig tensor (B, N) -> logits (B, 8, 512, 320) on the 0.2
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 
 import torch
@@ -100,8 +101,21 @@ class Mapper(nn.Module):
         p8, p4 = self.neck(f)
         return p8.view(B, N, *p8.shape[1:]), p4.view(B, N, *p4.shape[1:])
 
+    def coords(self):
+        """Context for arithmetic on coordinates.  Under bfloat16 autocast matrix products round to 8 bits: a point 100 m
+        ahead moves by up to 0.25 m, so projected points land a few pixels off (most in a tele camera) and a memory
+        moved with the car lands up to 0.45 m off, again on every frame.  cfg.extra["exact_geometry"] keeps such products
+        in full precision.  Every training sets it; a checkpoint without it was trained with the rounding and is run as
+        it was trained, under the precision of its caller."""
+        exact = (self.cfg.extra or {}).get("exact_geometry")
+        return torch.autocast("cuda", enabled=False) if exact else contextlib.nullcontext()
+
     @torch.no_grad()
     def geometry(self, rig: dict, img_hw: tuple[int, int]) -> dict:
+        with self.coords():
+            return self._geometry(rig, img_hw)
+
+    def _geometry(self, rig: dict, img_hw: tuple[int, int]) -> dict:
         H, W = img_hw
         # the ConvNeXt stem (4x4, stride 4) and downsamplers (2x2, stride 2) have no padding: floor sizes
         h8, w8 = H // 4 // 2, W // 4 // 2

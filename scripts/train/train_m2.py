@@ -110,6 +110,7 @@ def main():
     elif prep.pop("source", None):
         cfg.extra = {**{k: v for k, v in cfg.extra.items() if k != "prep"}, **({"prep": prep} if prep else {})}
     prep = prep or None
+    cfg.extra = {**(cfg.extra or {}), "exact_geometry": True}       # Mapper.coords, also when --init was trained without
     m1_args = {}                                    # the Mode-1 run's training augmentation ranges
     if (Path(args.init).parent / "config.json").exists():
         m1_args = json.loads((Path(args.init).parent / "config.json").read_text()).get("args", {})

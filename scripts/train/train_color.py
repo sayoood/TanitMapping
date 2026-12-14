@@ -274,6 +274,7 @@ def main():
                     map_location="cpu", weights_only=False)
     cfg = MapperConfig(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in sd["cfg"].items()})
     cfg.pretrained, cfg.color, cfg.color_head = False, True, args.head
+    cfg.extra = {**(cfg.extra or {}), "exact_geometry": True}                       # Mapper.coords
     model = Mapper(cfg)
     missing, unexpected = model.load_state_dict(sd.get("ema", sd.get("model")), strict=False)
     assert all(k.startswith("color.") for k in missing) and not unexpected, (missing, unexpected)

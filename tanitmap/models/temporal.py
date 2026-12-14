@@ -129,10 +129,14 @@ class TemporalMapper(nn.Module):
                 "E04": torch.zeros(B, 1, GRID04.H, GRID04.W, device=device, dtype=dtype),
                 "E08": torch.zeros(B, 1, GRID08.H, GRID08.W, device=device, dtype=dtype)}
 
+    def _warp(self, x, T, grid):
+        with self.m1.coords():
+            return warp_bev(x, T, grid)
+
     def _fuse08(self, S, E, b08, T, dtv):
         """Move the 0.8 m memory S and its evidence E by T and fuse the current evidence b08 into it."""
         one = torch.ones(b08.shape[0], 1, GRID08.H, GRID08.W, device=b08.device)
-        w = warp_bev(torch.cat([S.float(), E.float(), one], 1), T, GRID08)
+        w = self._warp(torch.cat([S.float(), E.float(), one], 1), T, GRID08)
         Sp, Ep = w[:, :self.c8].to(b08.dtype), (w[:, self.c8:self.c8 + 1] * w[:, -1:]).to(b08.dtype)
         S = self.refine08(self.gru08(Sp, b08, torch.cat([torch.log1p(Ep), dtv.expand_as(Ep)], 1)))
         return S, torch.clamp(Ep * 0.97 + 1.0, max=50.0)
@@ -164,12 +168,13 @@ class TemporalMapper(nn.Module):
         T = T_prior.float()
         if correct and not first:
             one08 = torch.ones(B, 1, GRID08.H, GRID08.W, device=b08.device)
-            Sw = warp_bev(torch.cat([Sp.float(), one08], 1), T, GRID08)
+            Sw = self._warp(torch.cat([Sp.float(), one08], 1), T, GRID08)
             d, logstd = self.pose(Sw[:, :-1].to(dtp), bp, Sw[:, -1:].to(dtp), dt)
-            T = se2(d[:, 0], d[:, 1], d[:, 2]) @ T
+            with self.m1.coords():
+                T = se2(d[:, 0], d[:, 1], d[:, 2]) @ T
             info["dpose"], info["dpose_logstd"] = d, logstd
         one04 = torch.ones(B, 1, GRID04.H, GRID04.W, device=b04.device)
-        w04 = warp_bev(torch.cat([state["S04"].float(), state["E04"].float(), one04], 1), T, GRID04)
+        w04 = self._warp(torch.cat([state["S04"].float(), state["E04"].float(), one04], 1), T, GRID04)
         S04p, E04p = w04[:, :self.c4].to(dtp), (w04[:, self.c4:self.c4 + 1] * w04[:, -1:]).to(dtp)
         dtv = dt.view(B, 1, 1, 1).to(dtp)
         S08, E08 = self._fuse08(state["S08"], state["E08"], b08, T, dtv)

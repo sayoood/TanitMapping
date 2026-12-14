@@ -9,6 +9,8 @@
   P2   determinism of rig compilation: deploy graph (frozen geometry) == training graph
   P3   Mode 2: deploy step == TemporalMapper.step
   P4   Mode 2 with several cameras: the motion correction equals that of the main camera alone, in any camera order
+  P5   precision: with cfg.extra["exact_geometry"], bfloat16 autocast changes neither the projected points nor the
+       motion of the memory; without it (older checkpoints) both follow autocast, as these models were trained
 
 Writes runs/eval/props/<name>.json.  Exits non-zero if a property fails.
 """
@@ -26,7 +28,7 @@ from tanitmap import paths  # noqa: E402
 from tanitmap.data import calib, corpus  # noqa: E402
 from tanitmap.deploy.runtime import DeployM1  # noqa: E402
 from tanitmap.geometry.virtual import crop_rows, roi_top  # noqa: E402
-from tanitmap.models.mapper import Mapper, MapperConfig, crop_gt  # noqa: E402
+from tanitmap.models.mapper import GRID04, Mapper, MapperConfig, crop_gt  # noqa: E402
 
 H, W = 320, 960
 
@@ -171,6 +173,23 @@ def main():
     res["P4_deploy_pose_memory_diff"] = float((s_ref["P08"] - o_dep[6]).abs().max())
     ok &= (res["P4_one_camera_keeps_one_memory"] and max(res["P4_T_3cam_vs_main_alone"], res["P4_T_camera_order"]) < 1e-3
            and d < 1e-3 and res["P4_deploy_pose_memory_diff"] < 1e-3)
+
+    # P5 coordinates under autocast: projected points in pixels, the moved memory in metres (it holds its own coordinates)
+    old, r5 = m.cfg.extra, sub(rig, [0, 1])
+    here = GRID04.centers("cuda").permute(2, 0, 1)[None]
+    inside = (here[0, 0] > 5) & (here[0, 0] < 95) & (here[0, 1].abs() < 25)             # cells that stay on the map
+    with torch.no_grad():
+        g0, w0 = m.geometry(r5, (H, W)), tm._warp(here, Tp, GRID04)
+        for name, flag in (("exact", True), ("as_trained", False)):
+            m.cfg.extra = {**(old or {}), "exact_geometry": flag}
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                g1, w1 = m.geometry(r5, (H, W)), tm._warp(here, Tp, GRID04)
+            both = g0["g4"]["valid"] & g1["g4"]["valid"]
+            res[f"P5_{name}_max_pixel_diff"] = float(((g0["g4"]["grid"] - g1["g4"]["grid"]).abs().amax(-1) * both).max()) * W / 2
+            res[f"P5_{name}_max_memory_diff_m"] = float((w0 - w1)[0, :, inside].abs().max())
+    m.cfg.extra = old
+    ok &= max(res["P5_exact_max_pixel_diff"], res["P5_exact_max_memory_diff_m"]) < 1e-6
+    ok &= min(res["P5_as_trained_max_pixel_diff"], res["P5_as_trained_max_memory_diff_m"]) > 0.05
 
     # per-cell view counts (cameras seeing a 0.4 m cell at any anchor) for real 1/3/7-camera rigs (Corollary 1)
     sets = {1: [corpus.FRONT], 3: [corpus.FRONT, "camera_cross_left_120fov", "camera_cross_right_120fov"],
