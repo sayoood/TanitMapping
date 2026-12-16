@@ -43,6 +43,9 @@ CLIPS = {
 }
 
 RUNS = {
+    "blend_v2": "combined map with a wide and a tele front camera: memory model close to the car, single-frame model "
+                "farther ahead",
+    "m2_v5": "memory model with a wide and a tele front camera",
     "blend_v1": "combined map: memory model close to the car, single-frame model farther ahead",
     "m1_v3_tele": "single-frame model with a wide and a tele front camera",
     "color_v1": "first colour model (implausible results)",
@@ -54,6 +57,10 @@ RUNS = {
 }
 
 EVIDENCE = {
+    "blend_v2": "Wide + tele combined map next to the earlier wide-only combined map, with the road behind the car and "
+                "our road colour. The same clips as the blend_v1 video.",
+    "m2_v5": "Wide + tele memory model, next to the same model without its tele camera. The same clips as the blend_v1 "
+             "video.",
     "blend_v1": "Combined map from the wide camera, with the road behind the car and our road colour.",
     "m1_v3_tele": "Wide + tele: our map painted into both cameras, next to the map of the same model without its tele "
                   "camera. The same clips as the blend_v1 video.",
