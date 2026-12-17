@@ -27,7 +27,16 @@ def main():
     ap.add_argument("--name", default=None)
     ap.add_argument("--max-clips", type=int, default=0)
     ap.add_argument("--override", default="", help="JSON dict merged into the suite definition")
+    ap.add_argument("--trt", default="", help="blend checkpoints: run through the TensorRT engines in this directory "
+                                               "(scripts/eval/build_blend_trt.py)")
+    ap.add_argument("--trt-parallel", action="store_true", help="run the two engines on two CUDA streams")
     a = ap.parse_args()
+    wrap = None
+    if a.trt:
+        from tanitmap.deploy.blend_trt import TRTBlendMapper
+
+        trt_dir = a.trt if a.trt.startswith("/") else str(paths.ROOT / a.trt)
+        wrap = lambda model: TRTBlendMapper(model, Path(trt_dir), parallel=a.trt_parallel)  # noqa: E731
     ckpt = a.ckpt if a.ckpt.startswith("/") else str(paths.ROOT / a.ckpt)
     name = a.name or Path(ckpt).parent.name
     pdir = EVAL_ROOT / a.suite / name
@@ -39,7 +48,7 @@ def main():
                                                         "elapsed_s": round(time.time() - t0), "updated": time.time()}))
 
     res = run_suite(a.suite, ckpt, name, a.max_clips, suite_override=json.loads(a.override) if a.override else None,
-                    progress=progress)
+                    progress=progress, wrap=wrap)
     (pdir / "progress.json").write_text(json.dumps({"kind": "eval", "step": 1, "total": 1, "status": "done",
                                                     "elapsed_s": round(time.time() - t0), "updated": time.time()}))
     for v, vr in res["variants"].items():

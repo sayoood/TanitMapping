@@ -157,7 +157,10 @@ class DeployM2(nn.Module):
         return res if self.main is None else res + self._fuse08(P08, PE08, bp, T, dtv)
 
 
-def export_onnx(module: nn.Module, example: tuple, path: Path, input_names, output_names, opset: int = 20):
+def export_onnx(module: nn.Module, example: tuple, path: Path, input_names, output_names, opset: int = 19):
+    # opset 19, not 20: GridSample-20 renames mode "bilinear" to "linear", and TensorRT 10.16's ONNX parser runs
+    # "linear" as nearest-neighbour sampling (checked against torch.nn.functional.grid_sample: opset 16-19 match to
+    # 3e-8, opset 20 equals mode="nearest").  Every lifting and memory warp would sample the nearest pixel.
     path.parent.mkdir(parents=True, exist_ok=True)
     # the fused nn.MultiheadAttention fast path (aten::_native_multi_head_attention) has no ONNX symbolic;
     # the reference path is numerically identical and exports to plain MatMul/Softmax
@@ -166,7 +169,7 @@ def export_onnx(module: nn.Module, example: tuple, path: Path, input_names, outp
     import copy
 
     mod = copy.deepcopy(module).cpu().float().eval()
-    ex = tuple(e.detach().cpu().float() for e in example)
+    ex = tuple(e.detach().cpu().float() if e.is_floating_point() else e.detach().cpu() for e in example)   # masks stay bool
     prev = torch.backends.mha.get_fastpath_enabled()
     torch.backends.mha.set_fastpath_enabled(False)
     try:
@@ -178,7 +181,22 @@ def export_onnx(module: nn.Module, example: tuple, path: Path, input_names, outp
     return path
 
 
-def build_engine(onnx_path: Path, engine_path: Path, fp16: bool = True, workspace_gb: float = 8.0) -> Path:
+def scope_regex(scopes):
+    """Module scopes ("/warp08/") -> a regex for TensorRT layer names.  The ONNX exporter names a node after the short
+    name of its module and numbers repeated calls of the same module: /warp08/, /warp08_1/, /warp08_2/."""
+    import re
+
+    if not scopes:
+        return None
+    return re.compile("|".join(re.escape(s.rstrip("/")) + r"(_\d+)?/" for s in scopes))
+
+
+def build_engine(onnx_path: Path, engine_path: Path, fp16: bool = True, workspace_gb: float = 8.0,
+                 fp32_scopes: tuple = (), aux_streams: int = -1, bf16: bool = False, bf16_scopes: tuple = ()) -> Path:
+    """fp32_scopes: layers whose ONNX node name contains one of these strings (module scopes such as "/warp04/") run
+    and output in FP32 under the FP16 flag.  bf16: allow BF16 kernels; bf16_scopes: layers that must run and output
+    in BF16 (a model trained under bf16 autocast can depend on that rounding).  aux_streams: TensorRT's auxiliary
+    streams for parallel branches (-1: its own choice)."""
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.WARNING)
@@ -190,8 +208,38 @@ def build_engine(onnx_path: Path, engine_path: Path, fp16: bool = True, workspac
         raise RuntimeError("ONNX parse failed: " + " | ".join(errs[:5]))
     cfg = builder.create_builder_config()
     cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, int(workspace_gb * (1 << 30)))
+    if aux_streams >= 0:
+        cfg.max_aux_streams = aux_streams
     if fp16:
         cfg.set_flag(trt.BuilderFlag.FP16)
+    if bf16 or bf16_scopes:
+        cfg.set_flag(trt.BuilderFlag.BF16)
+    if fp32_scopes or bf16_scopes:
+        cfg.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
+        floats = (trt.float32, trt.float16, trt.bfloat16)
+        n = {"FP32": 0, "BF16": 0}
+        re32, re16 = scope_regex(fp32_scopes), scope_regex(bf16_scopes)
+        for i in range(net.num_layers):
+            L = net.get_layer(i)
+            if L.type in (trt.LayerType.CONSTANT, trt.LayerType.SHAPE):
+                continue
+            want = (trt.float32, "FP32") if re32 and re32.search(L.name) else \
+                   (trt.bfloat16, "BF16") if re16 and re16.search(L.name) else None
+            if want is None:
+                continue
+            outs = [L.get_output(j) for j in range(L.num_outputs)]
+            if not outs or not all(o.dtype in floats for o in outs):
+                continue
+            if L.type == trt.LayerType.CAST:
+                L.__class__ = trt.ICastLayer
+                if L.to_type != want[0]:
+                    continue                        # a Cast keeps the type it casts to (TensorRT refuses another)
+            L.precision = want[0]
+            for j in range(L.num_outputs):
+                L.set_output_type(j, want[0])
+            n[want[1]] += 1
+        print(f"of {net.num_layers} layers: {n['FP32']} kept in FP32 ({', '.join(fp32_scopes)}), {n['BF16']} in BF16 "
+              f"({', '.join(bf16_scopes)})", flush=True)
     t = time.time()
     ser = builder.build_serialized_network(net, cfg)
     if ser is None:

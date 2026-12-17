@@ -179,11 +179,14 @@ def coverage02(model_m1: Mapper, x: dict, geo4: dict | None = None) -> torch.Ten
 
 @torch.no_grad()
 def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips: int = 0, dev="cuda",
-              suite_override: dict | None = None, progress=None) -> dict:
+              suite_override: dict | None = None, progress=None, wrap=None) -> dict:
+    """wrap: optional callable model -> model applied after loading (e.g. the TensorRT engines of a blend)."""
     suite = dict(SUITES[suite_name]) if suite_name in SUITES else {}
     if suite_override:
         suite.update(suite_override)
     model, kind = load_checkpoint(ckpt, dev)
+    if wrap is not None:
+        model = wrap(model)
     m1 = model.m1 if kind == "m2" else model
     modes = [m for m in suite.get("modes", ["m1"]) if (m in ("m1", "m3")) or (m == "m2" and kind == "m2")]
     # Mode 1 and Mode 3 are reported for the standalone Stage-1 checkpoint; a Mode-2 checkpoint (whose Mode-1 part
@@ -215,6 +218,9 @@ def run_suite(suite_name: str, ckpt: str, out_name: str | None = None, max_clips
     noise_levels = suite.get("odo_noise_sweep") or [suite.get("odo_noise", 0.0)]
     results = {"suite": suite_name, "solution": sol_id, "ckpt": str(ckpt), "kind": kind, "modes": modes,
                "clips": len(recs), "started": time.time(), "variants": {}}
+    if wrap is not None:
+        results["model_class"] = type(model).__name__
+        results["engines"] = getattr(model, "meta", None)
     t_start = time.time()
     n_done = 0
     n_total = len(recs) * len(variants) * len(noise_levels)
